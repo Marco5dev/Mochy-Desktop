@@ -1,11 +1,13 @@
 // mochy link speaks the android app's wi-fi protocol, so a phone and this computer can pair, steer each other, sync libraries and stream each other's song files
 
 pub mod auth;
+pub mod cloud;
+pub mod follow;
 pub mod http;
 pub mod mdns;
 pub mod snapshot;
 
-use crate::library::{AppSettings, IncomingChanges, Library};
+use crate::library::{AppSettings, IncomingChanges, Library, LocalPlaylist, RemoteLibrary};
 use crate::local::LocalMusic;
 use crate::youtube::models::{AlbumRef, ArtistRef, SongItem};
 use http::{Request, Response};
@@ -37,6 +39,10 @@ const CONTROLLER_QUIET_MS: i64 = 12_000;
 // a device too old to say why it refused a call is only taken as unlinked after this many refusals over this long
 const OLD_STRIKES: u32 = 3;
 const OLD_STRIKE_SPAN_MS: i64 = 10 * 60_000;
+// a phone is asked for its backup cloud this often while it's around, so a sign-in or a new timer there reaches this computer
+const CLOUD_ASK_GAP_MS: i64 = 10 * 60_000;
+// how many of its own uploads this computer keeps in the cloud, enough for a phone that's been away a while to catch up in order
+const CLOUD_KEEP: usize = 30;
 
 // what to do after a device turned a hello away
 enum Turned {
@@ -193,6 +199,32 @@ pub struct PlayerMirror {
     pub up_next: Vec<SongItem>,
     #[serde(default)]
     pub liked: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: bool,
+}
+
+// the backup cloud a phone handed over and how far this computer has got with it, kept in Cloud.json
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudState {
+    #[serde(default)]
+    account: Option<cloud::CloudAccount>,
+    // the last of this computer's changes already uploaded, and a sum of its playlists then
+    #[serde(default)]
+    head: u64,
+    #[serde(default)]
+    lists: String,
+    #[serde(default)]
+    upload_checked_at: i64,
+    #[serde(default)]
+    fetch_checked_at: i64,
+    // the newest of each phone's backups already taken in
+    #[serde(default)]
+    taken: HashMap<String, String>,
+    #[serde(skip)]
+    asked_at: HashMap<String, i64>,
 }
 
 // the device this computer steers, and what it last said it plays
@@ -210,6 +242,9 @@ pub struct RemoteView {
     pub liked: bool,
     pub up_next: Vec<(i64, SongItem)>,
     pub read_at: i64,
+    pub shuffle: bool,
+    // the phone's three modes, 0 is off, 1 the one song and 2 the whole queue
+    pub repeat: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -235,6 +270,8 @@ pub struct LinkStateView {
     pub remote: Option<RemoteView>,
     pub controller: Option<String>,
     pub shared_files: usize,
+    // the cloud this computer keeps in step through while a phone is away, and which phone set it up
+    pub cloud: Option<String>,
 }
 
 struct Pairing {
@@ -267,6 +304,11 @@ pub struct LinkHub {
     returned: Mutex<HashSet<String>>,
     revision: AtomicI64,
     controller: RwLock<Option<(String, i64)>>,
+    // the steered device and the settings of this computer it last took, so only changes go after the first time
+    followed: Mutex<Option<(String, serde_json::Map<String, Value>)>>,
+    cloud: Mutex<CloudState>,
+    // what the window says about the cloud, kept apart so drawing never waits on a slow upload
+    cloud_label: std::sync::RwLock<Option<String>>,
     verifier: std::sync::Mutex<auth::Verifier>,
     // how far each device's clock runs ahead of this one's, learned when it turned a call away for the time
     skews: std::sync::Mutex<HashMap<String, i64>>,
@@ -434,6 +476,11 @@ impl LinkHub {
             .no_proxy()
             .build()
             .unwrap_or_default();
+        let cloud_state: CloudState = std::fs::read_to_string(library.data_dir().join("Cloud.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let cloud_label = std::sync::RwLock::new(cloud_label_of(&cloud_state, &store.devices));
         Arc::new(Self {
             me: store.device_id.clone(),
             library,
@@ -452,6 +499,9 @@ impl LinkHub {
             syncing: Mutex::new(HashSet::new()),
             revision: AtomicI64::new(now_ms()),
             controller: RwLock::new(None),
+            followed: Mutex::new(None),
+            cloud: Mutex::new(cloud_state),
+            cloud_label,
             verifier: std::sync::Mutex::new(auth::Verifier::default()),
             skews: std::sync::Mutex::new(HashMap::new()),
             returned: Mutex::new(HashSet::new()),
@@ -506,6 +556,15 @@ impl LinkHub {
             loop {
                 hub.heartbeat().await;
                 tokio::time::sleep(HEARTBEAT).await;
+            }
+        });
+        let hub = self.clone();
+        tokio::spawn(async move {
+            // a couple of minutes first, so a phone on this wi-fi has said hello and isn't looked for in the cloud
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            loop {
+                hub.cloud_tick().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
         let hub = self.clone();
@@ -636,6 +695,7 @@ impl LinkHub {
             remote: self.remote.read().await.clone(),
             controller,
             shared_files: self.local.len().await,
+            cloud: self.cloud_label.read().ok().and_then(|l| l.clone()),
         }
     }
 
@@ -678,6 +738,8 @@ impl LinkHub {
             "index": mirror.index,
             "upNext": up_next,
             "liked": mirror.liked,
+            "shuffle": mirror.shuffle,
+            "repeat": if mirror.repeat { 1 } else { 0 },
             "style": "FLAGSHIP",
             "styles": [],
         });
@@ -847,16 +909,22 @@ impl LinkHub {
                     });
                 } else {
                     let position = body.get("position").and_then(|v| v.as_f64()).map(|ms| ms / 1000.0);
-                    self.emit("link://command", json!({ "type": "control", "action": action, "position": position }));
+                    self.emit("link://command", json!({ "type": "control", "action": action, "position": position, "value": body.get("value") }));
                 }
                 Response::ok()
             }
             "/style" => Response::ok(),
             "/settings" => {
+                // a controller's settings land here as a whole set, one key at a time from an older phone
                 if req.method == "POST" {
-                    let key = body.get("key").and_then(|v| v.as_str()).unwrap_or_default();
-                    if !self.write_setting(key, body.get("value").cloned().unwrap_or(Value::Null)).await {
-                        return Response::status(400, "unknown setting");
+                    match body.get("values").and_then(|v| v.as_object()) {
+                        Some(values) => self.follow_controller(values).await,
+                        None => {
+                            let key = body.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+                            if !self.write_setting(key, body.get("value").cloned().unwrap_or(Value::Null)).await {
+                                return Response::status(400, "unknown setting");
+                            }
+                        }
                     }
                 }
                 Response::json(&json!({ "settings": self.settings_json().await }))
@@ -922,8 +990,23 @@ impl LinkHub {
         ])
     }
 
+    // the controlling device's settings win here, and the window hears about it
+    async fn follow_controller(&self, values: &serde_json::Map<String, Value>) {
+        let mut s = self.library.get_settings().await;
+        if !follow::apply(&mut s, values) {
+            return;
+        }
+        let saved = self.library.update_settings(s).await;
+        self.emit("settings://changed", serde_json::to_value(saved).unwrap_or(Value::Null));
+    }
+
     async fn write_setting(&self, key: &str, value: Value) -> bool {
         let mut s: AppSettings = self.library.get_settings().await;
+        if follow::apply_one(&mut s, key, &value) {
+            let saved = self.library.update_settings(s).await;
+            self.emit("settings://changed", serde_json::to_value(saved).unwrap_or(Value::Null));
+            return true;
+        }
         let flag = value.as_bool();
         let text = value.as_str().map(str::to_string);
         match (key, flag, text) {
@@ -1115,6 +1198,7 @@ impl LinkHub {
         }
         self.save().await;
         self.library.forget_device(id).await;
+        self.drop_cloud_from(id).await;
         if self.remote.read().await.as_ref().map(|r| r.id == id).unwrap_or(false) {
             self.remote_stop().await;
         }
@@ -1404,6 +1488,7 @@ impl LinkHub {
             tokio::spawn(async move {
                 if let Some(hello) = hub.hello(&id).await {
                     hub.maybe_sync(&id, &hello).await;
+                    hub.ask_cloud(&id, &hello).await;
                 }
             });
         }
@@ -1606,16 +1691,8 @@ impl LinkHub {
                     Some(read)
                 }
             };
-            if let Some(mut remote) = remote {
-                // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
-                let echo = format!("pc:{}:", self.id());
-                remote.playlists.retain(|(pid, _, _)| !pid.starts_with(&echo));
-                let newest = remote.events.iter().map(|(_, at)| *at).max().unwrap_or(device.events_mark);
-                let songs = remote.songs.clone();
-                let liked = remote.liked.len();
-                let lists = remote.playlists.len();
-                self.library.apply_remote(id, &device.name, remote, device.last_sync_at).await;
-                self.with_device(id, |d| d.events_mark = d.events_mark.max(newest)).await;
+            if let Some(remote) = remote {
+                let (songs, liked, lists) = self.take_library(&device, remote).await;
                 summary.push(format!("{} likes, {} playlists", liked, lists));
                 self.pull_files(id, &base, &live.key, Some(&songs)).await;
             } else {
@@ -1628,6 +1705,20 @@ impl LinkHub {
         self.with_device(id, |d| d.last_sync_at = now_ms()).await;
         self.prune_journal().await;
         Ok(summary.join(", "))
+    }
+
+    // a phone's library folded into this one, over the wi-fi or out of its cloud backup, its plays counted only once
+    async fn take_library(&self, device: &PairedDevice, mut remote: RemoteLibrary) -> (HashMap<String, SongItem>, usize, usize) {
+        // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
+        let echo = format!("pc:{}:", self.id());
+        remote.playlists.retain(|(pid, _, _)| !pid.starts_with(&echo));
+        let newest = remote.events.iter().map(|(_, at)| *at).max().unwrap_or(device.events_mark);
+        let songs = remote.songs.clone();
+        let liked = remote.liked.len();
+        let lists = remote.playlists.len();
+        self.library.apply_remote(&device.id, &device.name, remote, device.last_sync_at).await;
+        self.with_device(&device.id, |d| d.events_mark = d.events_mark.max(newest)).await;
+        (songs, liked, lists)
     }
 
     async fn with_device(&self, id: &str, change: impl FnOnce(&mut PairedDevice)) {
@@ -1644,6 +1735,15 @@ impl LinkHub {
         let store = self.store.read().await;
         let lowest = store.devices.iter().filter(|d| d.mirror_library && d.kind != "tv").map(|d| d.pushed_seq).min();
         drop(store);
+        // what hasn't gone up to the cloud yet stays too, while this computer uploads there
+        let uploaded = {
+            let state = self.cloud.lock().await;
+            state.account.as_ref().filter(|a| a.auto).map(|_| state.head)
+        };
+        let lowest = match (lowest, uploaded) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(lowest) = lowest {
             self.library.prune_journal(lowest).await;
         }
@@ -1753,14 +1853,35 @@ impl LinkHub {
             liked: false,
             up_next: Vec::new(),
             read_at: now_ms(),
+            shuffle: false,
+            repeat: 0,
         };
         *self.remote.write().await = Some(view);
+        *self.followed.lock().await = None;
         self.poll_remote().await;
         self.changed();
         self.remote.read().await.clone().ok_or_else(|| "stopped".into())
     }
 
+    // this computer's settings win on the device it steers, all of them the first time and then only what changed since it last took them
+    pub async fn follow_settings(&self) {
+        let Some(target) = self.remote.read().await.as_ref().filter(|r| r.reachable).map(|r| r.id.clone()) else { return };
+        let now = follow::values(&self.library.get_settings().await);
+        let mut landed = self.followed.lock().await;
+        let send = match landed.as_ref().filter(|(id, _)| *id == target) {
+            Some((_, before)) => follow::changed(&now, before),
+            None => now.clone(),
+        };
+        if send.is_empty() {
+            return;
+        }
+        // noted even when it didn't go, or an older phone that can't take a set would be asked every second, and coming back sends it all again
+        let _ = self.remote_call("/settings", Some(json!({ "values": send }))).await;
+        *landed = Some((target, now));
+    }
+
     pub async fn remote_stop(&self) {
+        *self.followed.lock().await = None;
         *self.remote.write().await = None;
         self.emit("link://remote", Value::Null);
         self.changed();
@@ -1799,9 +1920,12 @@ impl LinkHub {
         let answer = self.remote_call("/now", None).await;
         let mut slot = self.remote.write().await;
         let Some(view) = slot.as_mut().filter(|v| v.id == target.id) else { return };
+        let was_reachable = view.reachable;
         match answer {
             Ok(now) => {
                 view.reachable = true;
+                view.shuffle = now.get("shuffle").and_then(|v| v.as_bool()).unwrap_or(false);
+                view.repeat = now.get("repeat").and_then(|v| v.as_i64()).unwrap_or(0);
                 view.song = now.get("song").and_then(song_from_wire);
                 view.playing = now.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
                 view.position = now.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
@@ -1821,8 +1945,16 @@ impl LinkHub {
             Err(_) => view.reachable = false,
         }
         let snapshot = serde_json::to_value(&*view).unwrap_or(Value::Null);
+        let came_back = view.reachable && (!was_reachable || self.followed.try_lock().map(|f| f.is_none()).unwrap_or(false));
         drop(slot);
         self.emit("link://remote", snapshot);
+        // the first answer, or the device back after being away, takes the whole set of settings again
+        if came_back {
+            if !was_reachable {
+                *self.followed.lock().await = None;
+            }
+            self.follow_settings().await;
+        }
     }
 
     // a queue picked here plays on the steered device instead, and a long one goes over as a window around the picked song
@@ -1849,6 +1981,190 @@ impl LinkHub {
         self.poll_remote().await;
         Ok(())
     }
+}
+
+// keeping in step through the backup cloud while a phone is away
+
+impl LinkHub {
+    // the phone's backup cloud, asked for now and then while it's around, so this computer can keep in step through it once they're apart
+    async fn ask_cloud(&self, id: &str, hello: &Value) {
+        let Some(device) = self.store.read().await.devices.iter().find(|d| d.id == id).cloned() else { return };
+        if device.kind == "tv" || device.kind == KIND || !device.mirror_library || hello.get("mirror").and_then(|v| v.as_bool()) == Some(false) {
+            return;
+        }
+        {
+            let mut state = self.cloud.lock().await;
+            let asked = state.asked_at.get(id).copied().unwrap_or(0);
+            if now_ms() - asked < CLOUD_ASK_GAP_MS {
+                return;
+            }
+            state.asked_at.insert(id.to_string(), now_ms());
+        }
+        let Some(live) = self.live_device(id).await else { return };
+        let Ok(answer) = self.signed(&self.client, format!("{}/cloud", live.base()), (&live.id, &live.key), None).send().await else { return };
+        // an older phone has no such call, and one with library sharing off says no
+        if !answer.status().is_success() {
+            return;
+        }
+        let Ok(body) = answer.json::<Value>().await else { return };
+        let sent = body.get("sealed").and_then(|v| v.as_str()).and_then(|sealed| cloud::open_sealed(&device.key, sealed));
+        let mut state = self.cloud.lock().await;
+        match sent.and_then(|v| serde_json::from_value::<cloud::CloudAccount>(v).ok()) {
+            Some(mut account) => {
+                account.from = device.id.clone();
+                // a phone that signed in to another cloud, or to another account, starts this computer's uploads over there
+                let moved = state.account.as_ref().is_none_or(|old| old.kind != account.kind || old.server_url != account.server_url || old.username != account.username || old.refresh_token != account.refresh_token);
+                if moved {
+                    state.head = 0;
+                    state.lists.clear();
+                    state.taken.clear();
+                    state.upload_checked_at = 0;
+                    state.fetch_checked_at = now_ms();
+                }
+                state.account = Some(account);
+            }
+            None if state.account.as_ref().is_some_and(|a| a.from == device.id) => state.account = None,
+            None => return,
+        }
+        self.save_cloud(&state).await;
+    }
+
+    // a phone unlinked from here takes its cloud with it
+    async fn drop_cloud_from(&self, id: &str) {
+        let mut state = self.cloud.lock().await;
+        if state.account.as_ref().is_some_and(|a| a.from == id) {
+            state.account = None;
+            state.taken.remove(id);
+            self.save_cloud(&state).await;
+        }
+    }
+
+    async fn save_cloud(&self, state: &CloudState) {
+        if let Ok(json) = serde_json::to_string_pretty(state) {
+            let _ = tokio::fs::write(self.library.data_dir().join("Cloud.json"), json).await;
+        }
+        let label = cloud_label_of(state, &self.store.read().await.devices);
+        if let Ok(mut slot) = self.cloud_label.write() {
+            *slot = label;
+        }
+        self.changed();
+    }
+
+    // on the phone's backup timer this computer's changes go up to the cloud, and the phone is caught up from its newest backup while it isn't on this wi-fi
+    async fn cloud_tick(&self) {
+        let mut state = self.cloud.lock().await;
+        let Some(mut account) = state.account.clone() else { return };
+        let now = now_ms();
+        let every = account.every_ms();
+        let (auto, phone_id, phone_name) = (account.auto, account.from.clone(), account.phone.clone());
+        let mut cloud = cloud::Cloud { account: &mut account, client: &self.slow };
+
+        if auto && now - state.upload_checked_at >= every {
+            state.upload_checked_at = now;
+            let (entries, songs, head) = self.library.journal_since(state.head).await;
+            let playlists = self.library.own_playlists().await;
+            let lists = playlists_mark(&playlists);
+            if !entries.is_empty() || lists != state.lists {
+                // only what changed since the last upload, so the phone takes each one once and in order
+                let mut body = snapshot::changes_body(&entries, &songs, &[], &playlists);
+                body["from"] = json!(self.me);
+                body["head"] = json!(head);
+                let name = format!("mochy-computer-{}-{}.json", self.me, chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+                match cloud.upload(&name, serde_json::to_vec(&body).unwrap_or_default()).await {
+                    Ok(()) => {
+                        state.head = head;
+                        state.lists = lists;
+                        self.trim_uploads(&mut cloud).await;
+                    }
+                    Err(e) => eprintln!("[link] couldn't upload to the cloud: {e}"),
+                }
+            }
+        }
+
+        if now - state.fetch_checked_at >= every {
+            state.fetch_checked_at = now;
+            let device = self.store.read().await.devices.iter().find(|d| d.id == phone_id && d.mirror_library).cloned();
+            if let Some(device) = device.filter(|_| !phone_name.is_empty()) {
+                if self.live_device(&device.id).await.is_none() {
+                    let last = state.taken.get(&device.id).cloned().unwrap_or_default();
+                    match self.catch_up_from_backup(&mut cloud, &device, &phone_name, &last).await {
+                        Ok(Some(taken)) => {
+                            state.taken.insert(device.id.clone(), taken);
+                            self.set_status(&device.id, "synced", Some("Caught up through the cloud".into())).await;
+                            self.emit("library://changed", Value::Null);
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[link] couldn't catch up from the cloud: {e}"),
+                    }
+                }
+            }
+        }
+
+        // a renewed dropbox login is kept, so the next tick doesn't renew it again
+        state.account = Some(account);
+        self.save_cloud(&state).await;
+    }
+
+    // the phone's newest backup, when it's newer than the one taken last, and the name taken comes back
+    async fn catch_up_from_backup(&self, cloud: &mut cloud::Cloud<'_>, device: &PairedDevice, phone: &str, last: &str) -> Result<Option<String>, String> {
+        let stamp = regex::Regex::new(r"-\d{8}-\d{6}\.zip$").map_err(|e| e.to_string())?;
+        let prefix = format!("mochy-backup-{phone}");
+        let newest = cloud
+            .list()
+            .await?
+            .into_iter()
+            .filter(|f| stamp.is_match(&f.name) && stamp.replace(&f.name, "") == prefix && f.name.as_str() > last)
+            .max_by(|a, b| a.name.cmp(&b.name));
+        let Some(newest) = newest else { return Ok(None) };
+        let zip = cloud.download(&newest).await?;
+        let device_id = device.id.clone();
+        let events_since = device.events_mark.max(now_ms() - 120 * 86_400_000);
+        let temp = self.library.data_dir().join(format!("cloud-{}.db", now_ms()));
+        let read = tokio::task::spawn_blocking(move || {
+            let db = cloud::zip_entry(&zip, "database/library.db").ok_or("the backup has no library in it")?;
+            std::fs::write(&temp, db).map_err(|e| e.to_string())?;
+            let out = snapshot::read(&temp, &device_id, events_since).map_err(|e| e.to_string());
+            let _ = std::fs::remove_file(&temp);
+            out
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        self.take_library(device, read).await;
+        Ok(Some(newest.name))
+    }
+
+    // this computer's oldest uploads past what a phone could still need go
+    async fn trim_uploads(&self, cloud: &mut cloud::Cloud<'_>) {
+        let mine = format!("mochy-computer-{}-", self.me);
+        let Ok(files) = cloud.list().await else { return };
+        let mut own: Vec<_> = files.into_iter().filter(|f| f.name.starts_with(&mine)).collect();
+        own.sort_by(|a, b| b.name.cmp(&a.name));
+        for old in own.iter().skip(CLOUD_KEEP) {
+            let _ = cloud.delete(old).await;
+        }
+    }
+}
+
+// what the devices page says about the cloud, none without one
+fn cloud_label_of(state: &CloudState, devices: &[PairedDevice]) -> Option<String> {
+    let account = state.account.as_ref()?;
+    let kind = if account.kind == "WebDav" { "WebDAV" } else { account.kind.as_str() };
+    let phone = devices.iter().find(|d| d.id == account.from).map(|d| d.name.as_str()).unwrap_or("your phone");
+    Some(format!("Keeps in step with {phone} through {kind} while you're apart"))
+}
+
+// a short sum of this computer's playlists, so one renamed or reordered is uploaded even with no likes or plays since
+fn playlists_mark(playlists: &[(LocalPlaylist, Vec<SongItem>)]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (list, songs) in playlists {
+        list.id.hash(&mut hasher);
+        list.name.hash(&mut hasher);
+        for song in songs {
+            song.id.hash(&mut hasher);
+        }
+    }
+    format!("{:x}", hasher.finish())
 }
 
 impl Drop for LinkHub {

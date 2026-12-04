@@ -208,6 +208,11 @@ impl Shell {
         if on == self.shuffle {
             return;
         }
+        // the steered phone shuffles its own queue, and the button shows its answer
+        if self.steer.is_some() {
+            self.shuffle = on;
+            return self.backend.link_remote_set("shuffle", serde_json::json!(on));
+        }
         self.shuffle = on;
         if on {
             self.unshuffled = Some(self.queue.clone());
@@ -217,6 +222,15 @@ impl Shell {
             self.index = original.iter().position(|s| Some(&s.id) == playing.as_ref()).unwrap_or(0);
             self.queue = original;
         }
+    }
+
+    // the one song over and over or not, here or on the steered phone
+    pub(crate) fn toggle_repeat(&mut self) {
+        self.repeat = !self.repeat;
+        if self.steer.is_some() {
+            return self.backend.link_remote_set("repeat", serde_json::json!(if self.repeat { 1 } else { 0 }));
+        }
+        self.push_player_mirror(true);
     }
 
     pub(super) fn shuffle_rest(&mut self) {

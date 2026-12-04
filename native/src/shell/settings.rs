@@ -305,9 +305,12 @@ fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_
         Category::Advanced => render_advanced(shell, ui, dirty, reset_defaults),
         Category::Experimental => render_experimental(shell, ui),
     };
-    // a steered phone's settings come first and this computer's own sit greyed out under them
+    // while a phone is steered, these same settings win on it too, so a line up top says so
     let body = match shell.steering_remote_name().filter(|_| shell.steer.is_some()) {
-        Some(phone) => col().w_full().child(super::settings_remote::render(shell, ui, &phone)).child(super::settings_remote::dead(body)),
+        Some(phone) => col()
+            .w_full()
+            .child(text(format!("While you control {phone}, the settings you change here change there too."), font(13.0, TEXT_SECONDARY).line_height(1.4)).margin(0.0, 0.0, 14.0, 6.0))
+            .child(body),
         None => body,
     };
     col().scroll_y(scroll_id).grow(1.0).min_w(0.0).h_full().pad(64.0, 44.0, 48.0, 40.0).child(body)

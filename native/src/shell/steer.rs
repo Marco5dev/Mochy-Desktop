@@ -12,6 +12,8 @@ pub(crate) struct Steer {
     index: usize,
     current: Option<SongItem>,
     unshuffled: Option<Vec<SongItem>>,
+    shuffle: bool,
+    repeat: bool,
     // the phone's own queue spot behind each song shown after the playing one, for jumping and removing
     spots: Vec<i64>,
 }
@@ -45,6 +47,8 @@ fn begin(shell: &mut Shell) {
         index: shell.index,
         current: shell.current.take(),
         unshuffled: shell.unshuffled.take(),
+        shuffle: shell.shuffle,
+        repeat: shell.repeat,
         spots: Vec::new(),
     });
     shell.backend.link_remote_watch(true);
@@ -55,6 +59,9 @@ fn show(shell: &mut Shell, remote: &RemoteView) {
     let changed = shell.current.as_ref().map(|s| &s.id) != remote.song.as_ref().map(|s| &s.id);
     let Some(steer) = shell.steer.as_mut() else { return };
     steer.spots = remote.up_next.iter().map(|(spot, _)| *spot).collect();
+    // the shuffle and repeat buttons light up the way the phone has them
+    shell.shuffle = remote.shuffle;
+    shell.repeat = remote.repeat != 0;
     shell.queue = remote.song.iter().cloned().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect();
     shell.index = 0;
     if !changed {
@@ -77,6 +84,8 @@ fn end(shell: &mut Shell) {
     shell.queue = steer.queue;
     shell.index = steer.index;
     shell.unshuffled = steer.unshuffled;
+    shell.shuffle = steer.shuffle;
+    shell.repeat = steer.repeat;
     shell.current = steer.current;
     shell.backend.link_remote_watch(false);
     match shell.current.clone() {

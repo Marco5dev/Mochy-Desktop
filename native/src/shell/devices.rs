@@ -109,8 +109,6 @@ fn render_main<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
                 shell.backend.link_remote_stop();
             } else {
                 shell.backend.link_remote_start(dev.id.clone());
-                shell.remote_open = true;
-                shell.backend.link_remote_watch(true);
             }
         }
         if ui.clicked(id_at("dev-detail", idx)) {
@@ -203,6 +201,10 @@ fn render_main<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
             group = group.child(row_el);
         }
         list_section = list_section.child(section_title("my cool device")).child(group);
+    }
+    // once a phone has handed over its backup cloud, a line says the two keep in step through it while apart
+    if let Some(cloud) = state.as_ref().and_then(|s| s.cloud.clone()) {
+        list_section = list_section.child(text(cloud, font(13.0, TEXT_SECONDARY).line_height(1.4)).margin(10.0, 0.0, 0.0, 8.0));
     }
 
     let add_id = id("dev-open-add");
@@ -478,8 +480,6 @@ fn render_detail<'a>(shell: &mut Shell, ui: &mut Ui, dev_id: &str) -> El<'a> {
             shell.backend.link_remote_stop();
         } else {
             shell.backend.link_remote_start(dev.id.clone());
-            shell.remote_open = true;
-            shell.backend.link_remote_watch(true);
         }
     }
     if ui.clicked(id("devd-sync")) {

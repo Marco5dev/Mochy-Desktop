@@ -22,7 +22,6 @@ mod settings;
 mod settings_integrations;
 mod settings_modules;
 mod settings_prefs;
-mod settings_remote;
 mod playlist_form;
 mod sheet;
 mod sleep_timer;
@@ -148,7 +147,6 @@ pub struct Shell {
     // this computer's own queue set aside while the player shows the phone it steers
     pub steer: Option<steer::Steer>,
     // the steered phone's own settings, shown at the top of the settings window
-    pub phone_settings: settings_remote::PhoneSettings,
     // the playhead the lyrics follow, smoothed onto the frame clock, and when it was last worked out
     clock: f64,
     clock_at: f32,
@@ -185,11 +183,10 @@ pub struct Shell {
     volume: volume::VolumeUi,
     // decoded covers waiting to upload to the gpu, dripped a few per frame so bursts never hitch
     pending_images: VecDeque<(String, Option<Pixels>)>,
-    // shared settings, storage stats, mochy link state, and remote popover
+    // shared settings, storage stats and mochy link state
     pub settings: AppSettings,
     pub storage: StorageStats,
     pub link_state: Option<LinkStateView>,
-    pub remote_open: bool,
     pub(crate) settings_ui: settings::SettingsUi,
     pub(crate) onboarding: onboarding::OnboardingUi,
     settings_loaded: bool,
@@ -320,7 +317,6 @@ impl Shell {
             queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
             steer: None,
-            phone_settings: settings_remote::PhoneSettings::default(),
             clock: 0.0,
             clock_at: 0.0,
             full_progress: None,
@@ -348,7 +344,6 @@ impl Shell {
             settings: AppSettings::default(),
             storage: StorageStats::default(),
             link_state: None,
-            remote_open: false,
             settings_ui: settings::SettingsUi::default(),
             onboarding: onboarding::OnboardingUi::default(),
             settings_loaded: false,
@@ -378,7 +373,6 @@ impl Shell {
     pub fn open_settings(&mut self, cat: Option<&str>, sub: Option<&str>) {
         let target = cat.and_then(settings_prefs::Category::from_str).unwrap_or(self.settings_ui.category);
         self.settings_ui.open_at(target, &self.backend);
-        self.phone_settings.reopened();
         if let Some(s) = sub {
             match (target, s) {
                 (settings_prefs::Category::AudioLab, "eq") => self.settings_ui.audio_lab_sub = Some("eq"),
@@ -755,7 +749,6 @@ impl Shell {
                 }
                 LinkReply::Command(cmd) => remote::handle_command(self, cmd),
                 LinkReply::Toast(msg) | LinkReply::RemoteError(msg) => self.toast(msg),
-                LinkReply::RemoteSettings(list) => self.phone_settings.arrived(list),
                 LinkReply::PairResult(Ok(dev)) => {
                     self.settings_ui.devices.on_paired(dev.name.clone());
                     self.toast(format!("Paired with {}.", dev.name));
@@ -973,9 +966,6 @@ impl Shell {
             push(Duration::from_millis(250));
         }
         if !self.full_open && ui.has_focus() {
-            push(Duration::from_millis(500));
-        }
-        if !self.full_open && self.remote_open && self.link_state.as_ref().and_then(|s| s.remote.as_ref()).is_some_and(|r| r.playing) {
             push(Duration::from_millis(500));
         }
         if self.sleep_timer.is_running() {
@@ -1208,7 +1198,7 @@ impl Shell {
             sheet::draw(self, ui, scene, text, m.width, m.height, scene.scale());
             playlist_form::draw(self, ui, scene, text, m.width, m.height, scene.scale());
             lyrics_menu::draw(self, ui, scene, text, m.width, m.height);
-            remote::draw(self, ui, scene, text, m.width, m.height);
+            remote::draw(self, ui, scene, text);
             settings::draw(self, ui, scene, text, m.width, m.height);
         }
         onboarding::draw(self, ui, scene, text, m.width, m.height, time);
@@ -1286,9 +1276,6 @@ impl Shell {
         } else if self.sheet.step_back() {
         } else if self.lyrics_menu.is_some() {
             self.lyrics_menu = None;
-        } else if self.remote_open {
-            self.remote_open = false;
-            self.backend.link_remote_watch(false);
         } else if self.queue_open {
             self.queue_open = false;
         } else if self.fullscreen {
@@ -1376,8 +1363,7 @@ impl Shell {
             self.push_player_mirror(true);
         }
         if ui.clicked(id("fp-repeat")) {
-            self.repeat = !self.repeat;
-            self.push_player_mirror(true);
+            self.toggle_repeat();
         }
         if ui.clicked(id("fp-seek")) {
             if let (Some(r), Some((x, _))) = (ui.rect(id("fp-seek")), ui.input.pointer) {
@@ -1395,7 +1381,7 @@ impl Shell {
             self.set_shuffle(!self.shuffle);
         }
         if ui.clicked(id("fpq-repeat")) {
-            self.repeat = !self.repeat;
+            self.toggle_repeat();
         }
         if let Some(i) = (0..self.queue.len()).find(|i| ui.clicked(id_at("fpq-row", *i))) {
             self.play_queued(i);
@@ -1432,7 +1418,7 @@ impl Shell {
             self.set_shuffle(!self.shuffle);
         }
         if ui.clicked(id("pill-repeat")) {
-            self.repeat = !self.repeat;
+            self.toggle_repeat();
         }
         if ui.clicked(id("pill-queue")) {
             self.toggle_pane(PaneTab::Queue);

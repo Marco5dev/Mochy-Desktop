@@ -229,8 +229,6 @@ pub enum LinkReply {
     PairingResult(Result<PairingView, String>),
     SyncResult { id: String, result: Result<String, String> },
     RemoteError(String),
-    // the steered phone's settings as it sends them, each with its section, title, type, value and options or range
-    RemoteSettings(Vec<Value>),
 }
 
 enum Request {
@@ -273,10 +271,8 @@ enum Request {
     LinkRemoteStart(String),
     LinkRemoteStop,
     LinkRemoteWatch(bool),
-    LinkRemoteCommand { action: String, position: Option<f64> },
+    LinkRemoteCommand { action: String, position: Option<f64>, value: Option<Value> },
     LinkRemoteQueue { action: String, index: i64 },
-    // the steered phone's own settings, and one of them changed when there's a key and a value
-    LinkRemoteSettings(Option<(String, Value)>),
     LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
     LinkUpdatePlayer(PlayerMirror),
     NowPlaying(Accounts, Listen),
@@ -621,6 +617,9 @@ impl Backend {
                                 Request::UpdateSettings(settings) => {
                                     let prev_folders = library.get_settings().await.shared_folders;
                                     let saved = library.update_settings(settings).await;
+                                    // a phone this computer steers takes the change too, without holding up the save
+                                    let hub = link.clone();
+                                    tokio::spawn(async move { hub.follow_settings().await });
                                     if saved.shared_folders != prev_folders {
                                         local.rescan(saved.shared_folders.clone()).await;
                                         let _ = link_outgoing.send(LinkReply::State(link.state().await));
@@ -743,10 +742,13 @@ impl Backend {
                                     }
                                     None
                                 }
-                                Request::LinkRemoteCommand { action, position } => {
+                                Request::LinkRemoteCommand { action, position, value } => {
                                     let mut body = json!({ "action": action });
                                     if let Some(pos) = position {
                                         body["position"] = json!((pos * 1000.0).round() as i64);
+                                    }
+                                    if let Some(value) = value {
+                                        body["value"] = value;
                                     }
                                     if let Err(e) = link.remote_call("/control", Some(body)).await {
                                         let _ = link_outgoing.send(LinkReply::RemoteError(e));
@@ -754,21 +756,6 @@ impl Backend {
                                     link.poll_remote().await;
                                     if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
                                         wake();
-                                    }
-                                    None
-                                }
-                                Request::LinkRemoteSettings(change) => {
-                                    let body = change.map(|(key, value)| json!({ "key": key, "value": value }));
-                                    match link.remote_call("/settings", body).await {
-                                        Ok(answer) => {
-                                            let list = answer.get("settings").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                                            if link_outgoing.send(LinkReply::RemoteSettings(list)).is_ok() {
-                                                wake();
-                                            }
-                                        }
-                                        Err(e) => {
-                                            let _ = link_outgoing.send(LinkReply::RemoteError(e));
-                                        }
                                     }
                                     None
                                 }
@@ -1167,12 +1154,12 @@ impl Backend {
     }
 
     pub fn link_remote_command(&self, action: &str, position: Option<f64>) {
-        let _ = self.requests.send(Request::LinkRemoteCommand { action: action.to_string(), position });
+        let _ = self.requests.send(Request::LinkRemoteCommand { action: action.to_string(), position, value: None });
     }
 
-    // the steered phone's settings, or one of them set to a new value first
-    pub fn link_remote_settings(&self, change: Option<(String, Value)>) {
-        let _ = self.requests.send(Request::LinkRemoteSettings(change));
+    // a button that says where it wants the phone to end up, like shuffle on or repeat off
+    pub fn link_remote_set(&self, action: &str, value: Value) {
+        let _ = self.requests.send(Request::LinkRemoteCommand { action: action.to_string(), position: None, value: Some(value) });
     }
 
     pub fn link_remote_queue(&self, action: &str, index: i64) {
