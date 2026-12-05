@@ -8,9 +8,11 @@ use rubato::{Fft, FixedSync, Resampler};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
@@ -141,8 +143,11 @@ impl Decoder {
                         }
                         Some(Track { session, buffer, gain, duration, frames: 0 })
                     }
+                    // a song skipped while it was still opening goes quietly, or its error would land on the next one
                     Err(e) => {
-                        self.shared.fail(e);
+                        if !buffer.dropped() {
+                            self.shared.fail(e);
+                        }
                         None
                     }
                 };
@@ -237,11 +242,14 @@ impl Decoder {
         }
     }
 
-    // the song ran out, a failed download says so, a queued song follows with no gap, otherwise the speaker plays out what's left
+    // the song ran out, a failed download says so unless the song was skipped, a queued song follows with no gap, otherwise the speaker plays out what's left
     fn finish_current(&mut self) {
-        if self.current.as_ref().is_some_and(|t| t.buffer.failed()) {
+        if let Some(track) = self.current.as_ref().filter(|t| t.buffer.failed()) {
+            let skipped = track.buffer.dropped();
             self.current = None;
-            self.shared.fail("The connection dropped partway through this song.".into());
+            if !skipped {
+                self.shared.fail("The connection dropped partway through this song.".into());
+            }
             return;
         }
         if self.queued.is_some() {
@@ -341,6 +349,17 @@ fn scale(stereo: &mut [f32], gain: f32) {
     }
 }
 
+// symphonia's own decoders plus opus, built once, so a phone's opus files and webm downloads play like any other song
+fn codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        registry
+    })
+}
+
 fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
     let failed = buffer.clone();
     let source = MediaSourceStream::new(Box::new(Reader::new(buffer)), MediaSourceStreamOptions::default());
@@ -356,7 +375,7 @@ fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
     let track = format.default_track(TrackType::Audio).ok_or("This song has no sound in it.")?;
     let track_id = track.id;
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("This song has no sound in it.")?.clone();
-    let decoder = symphonia::default::get_codecs()
+    let decoder = codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|_| "This song comes in a format the app can't play yet.".to_string())?;
     let in_rate = params.sample_rate.unwrap_or(44_100);

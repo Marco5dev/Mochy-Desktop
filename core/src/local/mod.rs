@@ -72,6 +72,8 @@ impl LocalTrack {
             "sampleRate": self.sample_rate,
             "bitDepth": self.bit_depth,
             "art": self.has_art,
+            // the file's own name, so a phone that copies it keeps the same name
+            "name": Path::new(&self.path).file_name().and_then(|n| n.to_str()),
         })
     }
 

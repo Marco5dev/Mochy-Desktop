@@ -523,6 +523,11 @@ fn build_stream<'a>(
         Some(r) => format!("{codec} · {}", khz(r)),
         None => codec.clone(),
     };
+    // a song streaming from a paired phone says which one
+    let quality_sub = match meta.and_then(|m| m.device.as_deref()) {
+        Some(device) => format!("From {device} · {quality_sub}"),
+        None => quality_sub,
+    };
 
     let prov_mark = match provider_name {
         "YouTube Music" => ("YT", Color::hex(0xff0033), Color::WHITE),

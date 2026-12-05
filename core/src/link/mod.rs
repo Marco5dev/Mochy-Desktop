@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
 
 pub const LINK_PORT: u16 = 47801;
@@ -44,6 +45,10 @@ const CLOUD_ASK_GAP_MS: i64 = 10 * 60_000;
 // how many of its own uploads this computer keeps in the cloud, enough for a phone that's been away a while to catch up in order
 const CLOUD_KEEP: usize = 30;
 
+// a copy from a phone comes over this much at a time, and a piece that won't come is tried this many times while the phone is looked for again
+const COPY_PIECE: u64 = 8 << 20;
+const COPY_TRIES: usize = 6;
+
 // what to do after a device turned a hello away
 enum Turned {
     Retry,
@@ -58,9 +63,27 @@ fn extension_for(mime: &str) -> &'static str {
         "audio/flac" | "audio/x-flac" => "flac",
         "audio/ogg" => "ogg",
         "audio/opus" => "opus",
+        "audio/webm" => "webm",
         "audio/wav" | "audio/x-wav" => "wav",
         _ => "m4a",
     }
+}
+
+// one ranged answer written onto the end of a copy, a server that ignored the range sent the file from its start so what's already here is skipped
+async fn write_piece(mut answer: reqwest::Response, file: &mut tokio::fs::File, at: &mut u64, total: &mut Option<u64>) -> Result<(), String> {
+    let from_range = answer.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
+    if total.is_none() {
+        *total = from_range.or(answer.content_length());
+    }
+    let mut skip = if answer.status().as_u16() == 200 { *at } else { 0 };
+    while let Ok(Some(bytes)) = answer.chunk().await {
+        let drop_n = skip.min(bytes.len() as u64) as usize;
+        skip -= drop_n as u64;
+        let fresh = &bytes[drop_n..];
+        file.write_all(fresh).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+        *at += fresh.len() as u64;
+    }
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -203,6 +226,13 @@ pub struct PlayerMirror {
     pub shuffle: bool,
     #[serde(default)]
     pub repeat: bool,
+    // this computer's own volume, 0 to 1, so a steering phone's slider starts where it really is
+    #[serde(default = "full_volume")]
+    pub volume: f32,
+}
+
+fn full_volume() -> f32 {
+    1.0
 }
 
 // the backup cloud a phone handed over and how far this computer has got with it, kept in Cloud.json
@@ -245,6 +275,8 @@ pub struct RemoteView {
     pub shuffle: bool,
     // the phone's three modes, 0 is off, 1 the one song and 2 the whole queue
     pub repeat: i64,
+    // the phone's media volume, 0 to 1, none from a phone too old to say
+    pub volume: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -400,7 +432,8 @@ impl ArtLinks {
 pub fn song_to_wire(song: &SongItem, art: Option<&ArtLinks>) -> Value {
     let thumbnail = if let Some(id) = song.thumbnail.strip_prefix("local-art:") {
         art.map(|a| Value::String(a.link(id))).unwrap_or(Value::Null)
-    } else if song.thumbnail.is_empty() {
+    } else if song.thumbnail.is_empty() || song.thumbnail.starts_with("link-art:") {
+        // a phone's own cover is only a marker here, and the phone shows its file's picture itself
         Value::Null
     } else {
         Value::String(song.thumbnail.clone())
@@ -740,6 +773,7 @@ impl LinkHub {
             "liked": mirror.liked,
             "shuffle": mirror.shuffle,
             "repeat": if mirror.repeat { 1 } else { 0 },
+            "volume": mirror.volume,
             "style": "FLAGSHIP",
             "styles": [],
         });
@@ -1771,7 +1805,8 @@ impl LinkHub {
                     .unwrap_or_default(),
                 album: f.get("album").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|a| AlbumRef { name: a.into(), id: String::new() }),
                 duration: f.get("duration").and_then(|v| v.as_i64()).filter(|d| *d > 0),
-                thumbnail: if f.get("art").and_then(|v| v.as_bool()).unwrap_or(false) { format!("link-art:{}:{}", id, fid) } else { String::new() },
+                // a phone doesn't say whether a file has a cover, so its own song files are asked for one anyway
+                thumbnail: if f.get("art").or_else(|| f.get("local")).and_then(|v| v.as_bool()).unwrap_or(false) { format!("link-art:{}:{}", id, fid) } else { String::new() },
                 explicit: false,
                 music_video_type: None,
                 source: None,
@@ -1796,16 +1831,85 @@ impl LinkHub {
         Some(format!("{}{}?{}", live.base(), path, signed))
     }
 
+    // a signed link to a file on a device, and with look_again the device is said hello to first, so a phone that changed address or dropped off the wi-fi for a moment is found again
+    pub async fn reach_file(&self, device_id: &str, path: &str, look_again: bool) -> Option<String> {
+        if look_again || self.live_device(device_id).await.is_none() {
+            self.hello(device_id).await;
+        }
+        self.file_url(device_id, path).await
+    }
+
+    // what the device said about one of its files when it last listed them, its size and format
+    pub async fn file_of(&self, device_id: &str, song_id: &str) -> Option<RemoteFile> {
+        self.store.read().await.files.get(device_id)?.iter().find(|f| f.song.id == song_id).cloned()
+    }
+
+    pub async fn device_name(&self, device_id: &str) -> Option<String> {
+        self.store.read().await.devices.iter().find(|d| d.id == device_id).map(|d| d.name.clone())
+    }
+
     // copies a song living on a paired phone into this computer's music folder, so it plays here with the phone away, and says what happened
     pub async fn save_file(&self, device_id: &str, song: &SongItem) -> Result<String, String> {
-        let url = self.file_url(device_id, &format!("/file/{}", song.id)).await.ok_or("The phone isn't around right now. Open Mochy there and try again.")?;
-        let answer = self.stream.get(&url).send().await.map_err(|_| "Couldn't reach the phone. Try again in a moment.")?;
-        if !answer.status().is_success() {
-            return Err("The phone wouldn't hand this song over. Check that sharing songs is on there.".into());
+        let path = format!("/file/{}", song.id);
+        let mut url = self.reach_file(device_id, &path, false).await.ok_or("The phone isn't around right now. Open Mochy there and try again.")?;
+        let mut copy: Option<(tokio::fs::File, PathBuf, PathBuf)> = None;
+        let mut at = 0u64;
+        let mut total: Option<u64> = None;
+        let mut misses = 0usize;
+        loop {
+            let asked = self.stream.get(&url).header("Range", format!("bytes={}-{}", at, at + COPY_PIECE - 1)).timeout(Duration::from_secs(60)).send().await;
+            let before = at;
+            match asked {
+                Ok(answer) if answer.status().is_success() => {
+                    if copy.is_none() {
+                        let mime = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                        copy = Some(self.start_copy(song, extension_for(&mime)).await?);
+                    }
+                    let Some((file, part, _)) = copy.as_mut() else { continue };
+                    if let Err(e) = write_piece(answer, file, &mut at, &mut total).await {
+                        let _ = tokio::fs::remove_file(&*part).await;
+                        return Err(e);
+                    }
+                }
+                // asked past the end of a file whose size never came, so it's all here
+                Ok(answer) if answer.status().as_u16() == 416 && at > 0 => break,
+                Ok(answer) if matches!(answer.status().as_u16(), 403 | 404) => {
+                    if let Some((_, part, _)) = &copy {
+                        let _ = tokio::fs::remove_file(part).await;
+                    }
+                    return Err("The phone wouldn't hand this song over. Check that sharing songs is on there.".into());
+                }
+                _ => {}
+            }
+            if total.is_some_and(|t| at >= t) {
+                break;
+            }
+            misses = if at > before { 0 } else { misses + 1 };
+            if misses > COPY_TRIES {
+                if let Some((_, part, _)) = &copy {
+                    let _ = tokio::fs::remove_file(part).await;
+                }
+                return Err("The copy kept dropping. Check both are on the same wi-fi and try again.".into());
+            }
+            if misses > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * misses as u64)).await;
+                // the phone may have moved or slept for a moment, so it's found again and the copy carries on from the same byte
+                if let Some(fresh) = self.reach_file(device_id, &path, misses >= 2).await {
+                    url = fresh;
+                }
+            }
         }
-        let mime = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let bytes = answer.bytes().await.map_err(|_| "The download stopped partway. Try again.")?;
+        let Some((mut file, part, target)) = copy else { return Err("The phone sent an empty file.".into()) };
+        file.flush().await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+        drop(file);
+        tokio::fs::rename(&part, &target).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+        let folders = self.library.get_settings().await.shared_folders;
+        self.local.rescan(folders).await;
+        Ok(format!("Copied \u{201c}{}\u{201d} to this computer.", song.title))
+    }
 
+    // the music folder a copy goes into, made and shared the first time, and a free name in it with a part file beside it until the copy is whole
+    async fn start_copy(&self, song: &SongItem, ext: &str) -> Result<(tokio::fs::File, PathBuf, PathBuf), String> {
         let mut settings = self.library.get_settings().await;
         let folder = match settings.shared_folders.first() {
             Some(first) => PathBuf::from(first),
@@ -1818,16 +1922,15 @@ impl LinkHub {
         };
         tokio::fs::create_dir_all(&folder).await.map_err(|_| "Couldn't make the music folder.")?;
         let stem: String = format!("{} - {}", song.artist_names(), song.title).chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
-        let ext = extension_for(&mime);
-        let mut path = folder.join(format!("{stem}.{ext}"));
+        let mut target = folder.join(format!("{stem}.{ext}"));
         let mut n = 2;
-        while path.exists() {
-            path = folder.join(format!("{stem} ({n}).{ext}"));
+        while target.exists() {
+            target = folder.join(format!("{stem} ({n}).{ext}"));
             n += 1;
         }
-        tokio::fs::write(&path, &bytes).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
-        self.local.rescan(settings.shared_folders.clone()).await;
-        Ok(format!("Saved \u{201c}{}\u{201d} to this computer.", song.title))
+        let part = target.with_extension(format!("{ext}.part"));
+        let file = tokio::fs::File::create(&part).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+        Ok((file, part, target))
     }
 
     pub fn stream_client(&self) -> &reqwest::Client {
@@ -1855,12 +1958,22 @@ impl LinkHub {
             read_at: now_ms(),
             shuffle: false,
             repeat: 0,
+            volume: None,
         };
         *self.remote.write().await = Some(view);
         *self.followed.lock().await = None;
         self.poll_remote().await;
         self.changed();
         self.remote.read().await.clone().ok_or_else(|| "stopped".into())
+    }
+
+    // moves what plays here onto a device from the same spot in the same song, and steers it from then on, one after the other so the queue never lands before the steering
+    pub async fn hand_over(&self, id: &str, songs: Vec<SongItem>, index: usize, position: f64) -> Result<(), String> {
+        self.remote_start(id).await?;
+        if songs.is_empty() {
+            return Ok(());
+        }
+        self.remote_play(songs, index, position, "play", None).await
     }
 
     // this computer's settings win on the device it steers, all of them the first time and then only what changed since it last took them
@@ -1926,6 +2039,7 @@ impl LinkHub {
                 view.reachable = true;
                 view.shuffle = now.get("shuffle").and_then(|v| v.as_bool()).unwrap_or(false);
                 view.repeat = now.get("repeat").and_then(|v| v.as_i64()).unwrap_or(0);
+                view.volume = now.get("volume").and_then(|v| v.as_f64()).map(|v| (v as f32).clamp(0.0, 1.0));
                 view.song = now.get("song").and_then(song_from_wire);
                 view.playing = now.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
                 view.position = now.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;

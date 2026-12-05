@@ -32,6 +32,9 @@ const DOWNLOAD_CHUNK: u64 = 1 << 20;
 const DOWNLOAD_TRIES: usize = 3;
 // how many times a song's link is swapped for a fresh one before giving up on it
 const MAX_REFRESHES: usize = 3;
+// a phone's song comes over in bigger pieces since the wi-fi has no youtube throttle, and a dropped piece is tried this many times while the phone is looked for again
+const LINK_CHUNK: u64 = 4 << 20;
+const LINK_TRIES: usize = 6;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(25);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -56,6 +59,8 @@ pub struct StreamMeta {
     pub loudness_db: Option<f64>,
     pub file_size: Option<u64>,
     pub media_id: String,
+    // the paired phone a song streams from, named in the stream info
+    pub device: Option<String>,
 }
 
 // a song ready to play, with its bytes arriving in the background and what youtube says about it
@@ -114,6 +119,8 @@ pub enum Reply {
     Settings(AppSettings),
     Storage(StorageStats),
     Toast(String),
+    // every speaker this computer has, for the device output page
+    Outputs(Vec<crate::audio::OutputChoice>),
     Integration(IntegrationNews),
     Update(UpdateNews),
     Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
@@ -240,6 +247,8 @@ enum Request {
     Canvas { song: SongItem, high_quality: bool },
     CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
     Stream { song: SongItem, high_quality: bool, fresh: bool },
+    // songs keep failing, so playback's connections and youtube session start over
+    Recover,
     Next(String),
     More { seed: String, continuation: Option<String> },
     Collection(CollectionId),
@@ -247,6 +256,7 @@ enum Request {
     SetPlaylistCover { playlist_id: String, cover: Option<String> },
     PickPlaylistCover { playlist_id: String },
     PickPicture,
+    Outputs,
     // a song living on a paired phone, copied into this computer's music folder
     SaveFromDevice(SongItem),
     ToggleLike(SongItem),
@@ -274,6 +284,7 @@ enum Request {
     LinkRemoteCommand { action: String, position: Option<f64>, value: Option<Value> },
     LinkRemoteQueue { action: String, index: i64 },
     LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
+    LinkHandOver { id: String, songs: Vec<SongItem>, index: usize, position: f64 },
     LinkUpdatePlayer(PlayerMirror),
     NowPlaying(Accounts, Listen),
     Scrobble(Accounts, Listen),
@@ -416,7 +427,12 @@ impl Backend {
                                 }
                                 Request::Image { key, url, width, height, blur, fit } => {
                                     let _permit = image_gate.acquire_owned().await.ok();
-                                    Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur, fit).await })
+                                    let pixels = match own_art(&link, &local, &url).await {
+                                        Some(Some(bytes)) => tokio::task::spawn_blocking(move || cover_pixels(&bytes, width, height, blur, false, fit)).await.ok().flatten(),
+                                        Some(None) => None,
+                                        None => fetch_image(&innertube, url, width, height, blur, fit).await,
+                                    };
+                                    Some(Reply::Image { key, pixels })
                                 }
                                 Request::Lyrics(song, pick) => {
                                     let song_id = song.id.clone();
@@ -478,7 +494,7 @@ impl Backend {
                                     }
                                     // a module that plays songs gets the first go, and youtube plays what none of them have
                                     let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
-                                    let mut result = linked_or_local(&innertube, &link, &local, &song).await;
+                                    let mut result = linked_or_local(&link, &local, &song).await;
                                     if song.source.is_none() {
                                         for module in &sources {
                                             if let Some(found) = modules::find_stream(&innertube.http, module, &track_of(&song)).await {
@@ -495,6 +511,10 @@ impl Backend {
                                         None => start_stream(&innertube, &song_id, high_quality).await,
                                     };
                                     Some(Reply::Stream { song_id, result })
+                                }
+                                Request::Recover => {
+                                    innertube.recover().await;
+                                    None
                                 }
                                 Request::Collection(id) => {
                                     let result = load_collection(&innertube, &library, &id).await;
@@ -543,6 +563,7 @@ impl Backend {
                                     let _ = link_outgoing.send(LinkReply::State(link.state().await));
                                     Some(Reply::Toast(note))
                                 }
+                                Request::Outputs => tokio::task::spawn_blocking(crate::audio::output_devices).await.ok().map(Reply::Outputs),
                                 Request::PickPicture => {
                                     let picked = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await;
                                     picked.map(Reply::PickedPicture)
@@ -765,6 +786,15 @@ impl Backend {
                                         let _ = link_outgoing.send(LinkReply::RemoteError(e));
                                     }
                                     link.poll_remote().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkHandOver { id, songs, index, position } => {
+                                    if let Err(e) = link.hand_over(&id, songs, index, position).await {
+                                        let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                    }
                                     if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
                                         wake();
                                     }
@@ -1019,6 +1049,10 @@ impl Backend {
         let _ = self.requests.send(Request::Stream { song: song.clone(), high_quality, fresh });
     }
 
+    pub fn recover(&self) {
+        let _ = self.requests.send(Request::Recover);
+    }
+
     pub fn modules(&self) {
         let _ = self.requests.send(Request::Modules);
     }
@@ -1062,6 +1096,11 @@ impl Backend {
     // a picture for a playlist that doesn't exist yet, cropped once the playlist is made
     pub fn pick_picture(&self) {
         let _ = self.requests.send(Request::PickPicture);
+    }
+
+    // asks for the list of speakers, which comes back as an outputs reply
+    pub fn outputs(&self) {
+        let _ = self.requests.send(Request::Outputs);
     }
 
     pub fn pick_playlist_cover(&self, playlist_id: String) {
@@ -1168,6 +1207,11 @@ impl Backend {
 
     pub fn link_remote_play(&self, songs: Vec<SongItem>, index: usize, position: f64, mode: &str, title: Option<String>) {
         let _ = self.requests.send(Request::LinkRemotePlay { songs, index, position, mode: mode.to_string(), title });
+    }
+
+    // what plays here goes over to a paired device, which this computer then steers
+    pub fn link_hand_over(&self, id: String, songs: Vec<SongItem>, index: usize, position: f64) {
+        let _ = self.requests.send(Request::LinkHandOver { id, songs, index, position });
     }
 
     pub fn link_update_player(&self, mirror: PlayerMirror) {
@@ -1513,18 +1557,12 @@ fn track_of(song: &SongItem) -> modules::Track {
     }
 }
 
-// a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
 // a song living on a paired phone plays from the phone over the wi-fi, and a file on this computer straight from the disk, while anything else is youtube's
-async fn linked_or_local(innertube: &Arc<InnerTube>, link: &LinkHub, local: &LocalMusic, song: &SongItem) -> Option<Result<Playable, String>> {
+async fn linked_or_local(link: &Arc<LinkHub>, local: &LocalMusic, song: &SongItem) -> Option<Result<Playable, String>> {
     let source = song.source.as_deref()?;
     let duration = song.duration.map(|d| d as f64);
     if let Some(device_id) = source.strip_prefix("link:") {
-        let Some(url) = link.file_url(device_id, &format!("/file/{}", song.id)).await else {
-            return Some(Err("This song lives on a phone that isn't around right now. Open Mochy there and try again.".into()));
-        };
-        let mut playable = start_module_stream(innertube, &song.id, modules::Found { url, format: String::new(), module: "Mochy Link".into() });
-        playable.duration = duration;
-        return Some(Ok(playable));
+        return Some(start_device_stream(link, device_id, song, duration).await);
     }
     if source != "local" {
         return None;
@@ -1546,10 +1584,34 @@ async fn linked_or_local(innertube: &Arc<InnerTube>, link: &LinkHub, local: &Loc
         loudness_db: None,
         file_size,
         media_id: song.id.clone(),
+        device: None,
     };
     Some(Ok(Playable { buffer, duration, loudness_db: None, meta }))
 }
 
+// a song living on a paired phone, found again first when it moved, then downloaded over the wi-fi and never asked of youtube
+async fn start_device_stream(link: &Arc<LinkHub>, device_id: &str, song: &SongItem, duration: Option<f64>) -> Result<Playable, String> {
+    let path = format!("/file/{}", song.id);
+    let away = "This song lives on a phone that isn't around right now. Open Mochy there and try again.";
+    let url = link.reach_file(device_id, &path, false).await.ok_or(away)?;
+    let file = link.file_of(device_id, &song.id).await;
+    let mime = file.as_ref().map(|f| f.mime.clone()).filter(|m| !m.is_empty());
+    let meta = StreamMeta {
+        provider: "Mochy Link".into(),
+        // left empty so the stream info names what the decoder really found, a phone's mime can't tell aac from alac
+        codec: String::new(),
+        mime,
+        file_size: file.as_ref().map(|f| f.bytes).filter(|b| *b > 0),
+        media_id: song.id.clone(),
+        device: link.device_name(device_id).await,
+        ..StreamMeta::default()
+    };
+    let buffer = StreamBuffer::new();
+    tokio::spawn(download_from_device(link.clone(), device_id.to_string(), path, url, buffer.clone()));
+    Ok(Playable { buffer, duration, loudness_db: None, meta })
+}
+
+// a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
 fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules::Found) -> Playable {
     let provider = if found.module.is_empty() { "Module".into() } else { found.module.clone() };
     let codec = if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() };
@@ -1581,13 +1643,25 @@ async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: b
     let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await;
     let info = match asked {
         Ok(Ok(info)) => info,
-        Ok(Err(reason)) if reason.to_lowercase().contains("sign in") || reason.to_lowercase().contains("age") => {
-            return Err("YouTube wants you signed in to play this one, so it was skipped.".into());
+        Ok(Err(reason)) => {
+            // youtube's own words go to the log, since the popup only says it in plain terms
+            crate::diag::log(&format!("no link for {song_id}: {reason}"));
+            let reason = reason.to_lowercase();
+            // the bot check is youtube doubting this computer for a while, not this song needing an account
+            if reason.contains("not a bot") {
+                return Err("YouTube is checking this isn't a bot. Try again in a moment.".into());
+            }
+            if reason.contains("sign in") || reason.contains("age") {
+                return Err("YouTube wants you signed in to play this one.".into());
+            }
+            return Err("YouTube wouldn't hand over this song. Try again in a moment.".into());
         }
-        Ok(Err(_)) => return Err("YouTube wouldn't hand over this song. Try again in a moment.".into()),
-        Err(_) => return Err("YouTube took too long to answer. Check your connection and try again.".into()),
+        Err(_) => {
+            crate::diag::log(&format!("no link for {song_id}: youtube didn't answer within {} seconds", STREAM_TIMEOUT.as_secs()));
+            return Err("YouTube took too long to answer. Check your connection and try again.".into());
+        }
     };
-    if info.codec != "AAC" {
+    if info.codec != "AAC" && info.codec != "Opus" {
         return Err("This song comes in a format the app can't play yet.".into());
     }
     let buffer = StreamBuffer::new();
@@ -1601,6 +1675,7 @@ async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: b
         loudness_db: info.loudness_db,
         file_size: info.content_length,
         media_id: song_id.to_string(),
+        device: None,
     };
     tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone()));
     Ok(Playable { buffer, duration, loudness_db, meta })
@@ -1613,13 +1688,15 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
     let mut refreshes = 0;
     let mut stalls = 0;
     loop {
-        if Arc::strong_count(&buffer) == 1 {
+        if unwanted(&buffer) {
             buffer.finish(false);
             return;
         }
+        // asked for each piece, so a song still downloading moves onto the new connections once playback starts fresh
+        let http = innertube.play_http();
         let mut fetched = None;
         for attempt in 0..DOWNLOAD_TRIES {
-            let mut request = innertube.http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
+            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
             for (k, v) in &info.headers {
                 request = request.header(k, v);
             }
@@ -1631,9 +1708,9 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
                 Err(_) => tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await,
             }
         }
-        let Some(mut response) = fetched else {
-            // the link probably ran out, so a fresh one for the same format picks up where this stopped
-            if refreshes < MAX_REFRESHES {
+        let Some(response) = fetched else {
+            // the link probably ran out, so a fresh one for the same format picks up where this stopped, and a module's link has no expiry so youtube isn't asked about it
+            if refreshes < MAX_REFRESHES && info.expires_at_unix > 0 {
                 refreshes += 1;
                 innertube.invalidate_stream(&song_id).await;
                 if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(&song_id, high_quality)).await {
@@ -1646,47 +1723,11 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
             buffer.finish(false);
             return;
         };
-        // the content range header says the whole size, and a plain 200 means the server sent everything at once
-        let from_range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
-        let size = from_range.or(if at == 0 { response.content_length() } else { None });
-        match (total, size) {
-            (None, Some(t)) => {
-                total = Some(t);
-                buffer.set_total(t);
-            }
-            // a fresh link to a different file would splice two songs together, so it's better to stop
-            (Some(known), Some(t)) if known != t => {
-                buffer.finish(false);
-                return;
-            }
-            _ => {}
-        }
         let before = at;
-        let mut cut = false;
-        // a server that ignored the range sent the song from its start, so what's already here is skipped
-        let mut skip = if response.status().as_u16() == 200 { at as usize } else { 0 };
-        loop {
-            if Arc::strong_count(&buffer) == 1 {
-                buffer.finish(false);
-                return;
-            }
-            match response.chunk().await {
-                Ok(Some(bytes)) => {
-                    let fresh = &bytes[skip.min(bytes.len())..];
-                    skip -= skip.min(bytes.len());
-                    at += fresh.len() as u64;
-                    buffer.push(fresh);
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    cut = true;
-                    break;
-                }
-            }
-        }
-        if total.is_none_or(|t| at >= t) && !cut {
-            buffer.finish(true);
-            return;
+        match take_answer(response, &buffer, &mut at, &mut total).await {
+            Taken::Finished => return buffer.finish(true),
+            Taken::Stop => return buffer.finish(false),
+            Taken::More => {}
         }
         // a connection that keeps dropping without moving forward is given up on
         stalls = if at > before { 0 } else { stalls + 1 };
@@ -1695,6 +1736,111 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
             return;
         }
     }
+}
+
+// nothing will ever read this song, the player let go of it or skipped past it
+fn unwanted(buffer: &Arc<StreamBuffer>) -> bool {
+    Arc::strong_count(buffer) == 1 || buffer.dropped()
+}
+
+// how one ranged answer went, the whole song is here, more is still to come, or the download has to stop
+enum Taken {
+    Finished,
+    More,
+    Stop,
+}
+
+// pours one ranged answer into the buffer from where the download got to
+async fn take_answer(mut response: reqwest::Response, buffer: &Arc<StreamBuffer>, at: &mut u64, total: &mut Option<u64>) -> Taken {
+    // the content range header says the whole size, and a plain 200 means the server sent everything at once
+    let from_range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
+    let size = from_range.or(if *at == 0 { response.content_length() } else { None });
+    match (*total, size) {
+        (None, Some(t)) => {
+            *total = Some(t);
+            buffer.set_total(t);
+        }
+        // a fresh link to a different file would splice two songs together, so it's better to stop
+        (Some(known), Some(t)) if known != t => return Taken::Stop,
+        _ => {}
+    }
+    let mut cut = false;
+    // a server that ignored the range sent the song from its start, so what's already here is skipped
+    let mut skip = if response.status().as_u16() == 200 { *at as usize } else { 0 };
+    loop {
+        if unwanted(buffer) {
+            return Taken::Stop;
+        }
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                let fresh = &bytes[skip.min(bytes.len())..];
+                skip -= skip.min(bytes.len());
+                *at += fresh.len() as u64;
+                buffer.push(fresh);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                cut = true;
+                break;
+            }
+        }
+    }
+    if total.is_none_or(|t| *at >= t) && !cut {
+        Taken::Finished
+    } else {
+        Taken::More
+    }
+}
+
+// a phone's song a few megabytes at a time, and a dropped piece looks for the phone again and carries on from the same byte
+async fn download_from_device(link: Arc<LinkHub>, device_id: String, path: String, mut url: String, buffer: Arc<StreamBuffer>) {
+    let client = link.stream_client().clone();
+    let mut at = 0u64;
+    let mut total: Option<u64> = None;
+    let mut misses = 0usize;
+    loop {
+        if unwanted(&buffer) {
+            return buffer.finish(false);
+        }
+        let asked = client.get(&url).header("Range", format!("bytes={}-{}", at, at + LINK_CHUNK - 1)).timeout(Duration::from_secs(30)).send().await;
+        let response = match asked {
+            Ok(r) if r.status().is_success() => Some(r),
+            // sharing switched off or the file gone, so asking again won't help
+            Ok(r) if matches!(r.status().as_u16(), 403 | 404 | 416) => return buffer.finish(false),
+            _ => None,
+        };
+        let before = at;
+        if let Some(response) = response {
+            match take_answer(response, &buffer, &mut at, &mut total).await {
+                Taken::Finished => return buffer.finish(true),
+                Taken::Stop => return buffer.finish(false),
+                Taken::More => {}
+            }
+        }
+        misses = if at > before { 0 } else { misses + 1 };
+        if misses > LINK_TRIES {
+            return buffer.finish(false);
+        }
+        if misses > 0 {
+            tokio::time::sleep(Duration::from_millis(500 * misses as u64)).await;
+            // the phone may have moved to another address, or the wi-fi blinked, so it's said hello to again and the link signed fresh
+            if let Some(fresh) = link.reach_file(&device_id, &path, misses >= 2).await {
+                url = fresh;
+            }
+        }
+    }
+}
+
+// a cover kept inside a song file on this computer or on a paired phone, none for a web url, and an empty answer when the file has no picture or the phone is away
+async fn own_art(link: &LinkHub, local: &LocalMusic, url: &str) -> Option<Option<Vec<u8>>> {
+    if let Some(id) = url.strip_prefix("local-art:") {
+        return Some(local.art(id).await.map(|(bytes, _)| bytes));
+    }
+    let (device, song) = url.strip_prefix("link-art:")?.split_once(':')?;
+    let Some(signed) = link.file_url(device, &format!("/cover/{song}")).await else { return Some(None) };
+    let answer = link.stream_client().get(signed).timeout(IMAGE_TIMEOUT).send().await.ok().and_then(|r| r.error_for_status().ok());
+    let Some(answer) = answer else { return Some(None) };
+    Some(answer.bytes().await.ok().map(|b| b.to_vec()))
 }
 
 async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32, blur: f32, fit: bool) -> Option<Pixels> {

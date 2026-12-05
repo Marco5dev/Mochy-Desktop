@@ -68,7 +68,11 @@ pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result
                 _ => None,
             },
             duration: duration.filter(|d| *d > 0),
-            thumbnail: web_url(thumb),
+            // a phone's own file has its cover inside it, so the phone is asked for that picture instead
+            thumbnail: match web_url(thumb) {
+                url if url.is_empty() && phone_only => format!("link-art:{}:{}", device_id, id),
+                url => url,
+            },
             explicit: explicit.unwrap_or(0) != 0,
             music_video_type: None,
             source: phone_only.then(|| format!("link:{}", device_id)),
@@ -305,7 +309,7 @@ mod tests {
         assert_eq!(remote.liked, vec![("yt1".to_string(), 1000)]);
         assert_eq!(remote.songs["yt1"].artists[0].id.as_deref(), Some("UCa"));
         assert_eq!(remote.songs["LOCAL_9"].source.as_deref(), Some("link:dev"));
-        assert_eq!(remote.songs["LOCAL_9"].thumbnail, "");
+        assert_eq!(remote.songs["LOCAL_9"].thumbnail, "link-art:dev:LOCAL_9");
         assert_eq!(remote.playlists, vec![("p1".to_string(), "Road".to_string(), vec!["LOCAL_9".to_string()])]);
         assert_eq!(remote.events, vec![("yt1".to_string(), 5000)]);
         let _ = std::fs::remove_dir_all(&dir);
