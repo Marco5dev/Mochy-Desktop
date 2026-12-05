@@ -1,7 +1,7 @@
 // the link's side of the player, what this computer tells a phone that steers it, what it does when told, and the little pill saying a phone is in the loop
 
 use super::devices::DevicesSub;
-use super::settings_prefs::blur_enabled;
+use super::settings_prefs::{blur_enabled, canvas_high_quality, set_pref, yt_video_enabled};
 use super::Shell;
 use crate::gfx::{Color, Rect, Scene, TextSystem};
 use crate::theme::{GLASS_BLUR, GLASS_SATURATION, GLASS_TINT};
@@ -125,6 +125,34 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
         }
         // the phone has a repeat for the whole queue too, which this computer doesn't, so any repeat is the one song here
         "repeat" => shell.repeat = value.and_then(|v| v.as_i64()).map_or(!shell.repeat, |mode| mode != 0),
+        // "see video" tapped on the controlling phone shows or hides the youtube video here too
+        "video" => {
+            let on = value.and_then(|v| v.as_bool()).unwrap_or(!yt_video_enabled(&shell.settings));
+            set_pref(&mut shell.settings, &["nowPlaying", "ytVideoBackground"], serde_json::json!(on));
+            shell.backend.update_settings(shell.settings.clone());
+            if on && yt_video_enabled(&shell.settings) {
+                if let Some(song) = shell.current.clone() {
+                    shell.backend.video_stream(song, canvas_high_quality(&shell.settings));
+                    shell.full_open = true;
+                }
+            }
+        }
+        "radio" => {
+            if shell.current.is_some() {
+                shell.start_radio();
+            }
+        }
+        "sleep_timer" => {
+            if let Some(obj) = value.and_then(|v| v.as_object()) {
+                if obj.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                    shell.sleep_timer.clear();
+                } else if obj.get("endOfSong").and_then(|v| v.as_bool()) == Some(true) {
+                    shell.sleep_timer.start_end_of_song();
+                } else if let Some(secs) = obj.get("seconds").and_then(|v| v.as_u64()).filter(|&s| s > 0) {
+                    shell.sleep_timer.start_seconds(secs);
+                }
+            }
+        }
         _ => {}
     }
 }

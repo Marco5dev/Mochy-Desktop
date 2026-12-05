@@ -665,9 +665,24 @@ impl Shell {
                 }
             }
             Reply::Settings(s) => {
+                let was_yt = settings_prefs::yt_video_enabled(&self.settings);
+                let was_canvas = settings_prefs::animated_covers_enabled(&self.settings);
+                let was_hq = settings_prefs::canvas_high_quality(&self.settings);
                 self.settings = s;
                 self.settings_ui.devices.device_name_synced = false;
                 self.apply_settings();
+                // if a controlling phone toggled video or cover quality remotely, start or refresh the stream right away
+                let now_yt = settings_prefs::yt_video_enabled(&self.settings);
+                let now_canvas = settings_prefs::animated_covers_enabled(&self.settings);
+                let now_hq = settings_prefs::canvas_high_quality(&self.settings);
+                if let Some(song) = self.current.clone() {
+                    if now_yt && (!was_yt || now_hq != was_hq) {
+                        self.backend.video_stream(song.clone(), now_hq);
+                    }
+                    if now_canvas && (!was_canvas || now_hq != was_hq) {
+                        self.backend.canvas(song, now_hq);
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 self.sync_top_bar_pref_once();
                 self.maybe_check_update();
