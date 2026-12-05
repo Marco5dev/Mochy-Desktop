@@ -19,15 +19,45 @@ pub(crate) struct Output {
     pub device_name: Option<String>,
 }
 
+// a speaker someone can pick, its id as text so it keeps in the settings, and its name
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputChoice {
+    pub id: String,
+    pub name: String,
+}
+
 // the system's current default output, to compare against the one in use
 pub(crate) fn default_device() -> Option<cpal::DeviceId> {
     cpal::default_host().default_output_device().and_then(|d| d.id().ok())
 }
 
-// the default output device at its own rate, so the system never switches the hardware's rate under other apps
-pub(crate) fn open(shared: Arc<Shared>, make_ring: impl FnOnce(u32, usize) -> Consumer<f32>) -> Result<Output, String> {
+// every speaker the system has right now, slow on some linux setups so it's never asked from a frame
+pub fn devices() -> Vec<OutputChoice> {
+    let Ok(found) = cpal::default_host().output_devices() else { return Vec::new() };
+    found
+        .filter_map(|d| {
+            let id = d.id().ok()?.to_string();
+            let name = d.description().ok().map(|n| n.name().to_string()).unwrap_or_else(|| id.clone());
+            Some(OutputChoice { id, name })
+        })
+        .collect()
+}
+
+// the picked speaker when it's plugged in, otherwise the system's default one
+fn pick(host: &cpal::Host, preferred: Option<&str>) -> Option<cpal::Device> {
+    let chosen = preferred.and_then(|p| p.parse::<cpal::DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
+    chosen.or_else(|| host.default_output_device())
+}
+
+// true when the picked speaker is plugged in, so a player on the default one can move back to it
+pub(crate) fn has_device(id: &str) -> bool {
+    id.parse::<cpal::DeviceId>().ok().is_some_and(|id| cpal::default_host().device_by_id(&id).is_some())
+}
+
+// the picked or default output device at its own rate, so the system never switches the hardware's rate under other apps
+pub(crate) fn open(shared: Arc<Shared>, preferred: Option<&str>, make_ring: impl FnOnce(u32, usize) -> Consumer<f32>) -> Result<Output, String> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or("There's no sound output on this computer.")?;
+    let device = pick(&host, preferred).ok_or("There's no sound output on this computer.")?;
     let supported = device.default_output_config().map_err(|_| "Couldn't use the sound output. Check your speakers or headphones.".to_string())?;
     let rate = supported.sample_rate();
     let channels = supported.channels() as usize;
@@ -41,6 +71,7 @@ pub(crate) fn open(shared: Arc<Shared>, make_ring: impl FnOnce(u32, usize) -> Co
     let callback_shared = shared.clone();
     let callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
         let shared = &callback_shared;
+        shared.beats.fetch_add(1, Ordering::Relaxed);
         let ch = channels.max(1);
         if shared.flush.load(Ordering::Acquire) {
             let queued = ring.slots();

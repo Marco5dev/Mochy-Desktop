@@ -58,6 +58,7 @@ enum Act {
     ToggleYtVideo,
     ToggleHqCovers,
     SleepTimer,
+    Output,
 }
 
 // one card or row, what it does, its icon and its words
@@ -76,6 +77,7 @@ pub(super) enum Page {
     AboutSource,
     StreamInfo,
     SleepTimer,
+    Output,
 }
 
 // what to do with a list of songs once they're here
@@ -132,7 +134,7 @@ impl SheetState {
         match self.page {
             Page::AboutSource => self.page = Page::AboutSong,
             Page::AboutSong | Page::StreamInfo => self.page = Page::SongDetails,
-            Page::SongDetails | Page::SleepTimer if self.return_to_actions => self.page = Page::Actions,
+            Page::SongDetails | Page::SleepTimer | Page::Output if self.return_to_actions => self.page = Page::Actions,
             Page::Playlists | Page::Delete => self.page = Page::Actions,
             _ => self.open = false,
         }
@@ -238,6 +240,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                     Item(Act::ToggleYtVideo, "play", "YouTube video"),
                     Item(Act::ToggleHqCovers, "sparkles", "High quality covers"),
                     Item(Act::SleepTimer, "clock", "Sleep timer"),
+                    Item(Act::Output, "volume", "Device output"),
                 ]);
             }
             let mut take_out = Vec::new();
@@ -252,7 +255,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                 groups.push(take_out);
             }
             let download = match song.source.as_deref() {
-                Some(s) if s.starts_with("link:") => "Download to this computer",
+                Some(s) if s.starts_with("link:") => "Copy to this computer",
                 _ => "Download",
             };
             ([Item(Act::Download, "download", download), Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
@@ -323,6 +326,7 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
             }
         }
         Page::SleepTimer => super::sleep_timer::clicks(shell, ui),
+        Page::Output => super::play_on::clicks(shell, ui),
     }
 }
 
@@ -335,6 +339,7 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         Act::Delete => Some(Page::Delete),
         Act::SongDetails => Some(Page::SongDetails),
         Act::SleepTimer => Some(Page::SleepTimer),
+        Act::Output => Some(Page::Output),
         _ => None,
     };
     if let Some(page) = next_page {
@@ -387,7 +392,7 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         (Act::Download, Target::Song { song, .. }) => match song.source.as_deref() {
             Some(s) if s.starts_with("link:") => {
                 shell.backend.save_from_device(song.clone());
-                shell.toast("Downloading from the phone...".into());
+                shell.toast("Copying from the phone...".into());
             }
             Some("local") => shell.toast("u sure bud its already exist in ur device.".into()),
             _ => shell.toast("downloadin... 67%... failed, not yet on desktop".into()),
@@ -635,7 +640,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     scrim(ui, scene, text_system, id("sheet-scrim"), open, w, h);
     let width = match page {
         Page::Actions | Page::Playlists | Page::Delete => WIDTH,
-        Page::SongDetails | Page::AboutSource | Page::SleepTimer => 320.0,
+        Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output => 320.0,
         Page::AboutSong | Page::StreamInfo => 360.0,
     }
     .min((w - 32.0).max(260.0));
@@ -648,6 +653,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
             _ => (Vec::new(), 120.0),
         },
         Page::SleepTimer => super::sleep_timer::build(shell, ui, show_back),
+        Page::Output => super::play_on::build(shell, ui, show_back),
     };
     let clamped = ph.min((h - 32.0).max(240.0));
     let (rect, rise) = place(ui, anchor, at, w, h, width, clamped);

@@ -12,6 +12,7 @@ mod onboarding;
 mod onboarding_girl;
 mod pane;
 mod pill;
+mod play_on;
 mod playback;
 mod profiles;
 mod player;
@@ -139,6 +140,7 @@ pub struct Shell {
     pub song_about: song_details::SongAboutCache,
     // countdown state for the sleep timer inside the shared menu
     pub sleep_timer: sleep_timer::SleepTimer,
+    play_on: play_on::PlayOnUi,
     // container and provider metadata for the playing audio stream and the prefetched next one
     pub stream_meta: Option<crate::backend::StreamMeta>,
     pub queued_stream_meta: Option<crate::backend::StreamMeta>,
@@ -313,6 +315,7 @@ impl Shell {
             sheet: sheet::SheetState::default(),
             song_about: song_details::SongAboutCache::default(),
             sleep_timer: sleep_timer::SleepTimer::default(),
+            play_on: play_on::PlayOnUi::default(),
             stream_meta: None,
             queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
@@ -410,6 +413,7 @@ impl Shell {
     pub(crate) fn apply_settings(&mut self) {
         self.player.set_eq(settings_prefs::build_eq_settings(&self.settings));
         self.player.set_crossfade(settings_prefs::crossfade_secs(&self.settings));
+        self.player.set_output(play_on::picked_output(self));
         self.restore_volume();
     }
 
@@ -431,7 +435,7 @@ impl Shell {
         }
         let now = self.clock_at;
         let song_id = self.current.as_ref().map(|s| s.id.as_str()).unwrap_or("");
-        let mut sig = (self.playing() as u64) ^ ((self.index as u64) << 2) ^ ((self.queue.len() as u64) << 16) ^ ((self.current_liked() as u64) << 1);
+        let mut sig = (self.playing() as u64) ^ ((self.index as u64) << 2) ^ ((self.queue.len() as u64) << 16) ^ ((self.current_liked() as u64) << 1) ^ (((self.player.volume() * 100.0).round() as u64) << 40);
         for b in song_id.bytes() {
             sig = (sig ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
@@ -688,6 +692,7 @@ impl Shell {
                 self.maybe_check_update();
             }
             Reply::Storage(stats) => self.storage = stats,
+            Reply::Outputs(list) => self.accept_outputs(list),
             Reply::PickedPicture(path) => self.playlist_form.picked(path),
             Reply::Toast(msg) => {
                 self.modules.adding = false;

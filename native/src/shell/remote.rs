@@ -12,6 +12,8 @@ use mochy_core::youtube::models::SongItem;
 
 const LIVE_DOT: Color = Color::hex(0x4ade80);
 const AWAY_DOT: Color = Color::hex(0xff5c5c);
+// one press of a steering phone's volume key, the same step the phone takes for itself
+const VOLUME_STEP: f32 = 0.1;
 
 // builds a PlayerMirror snapshot of local playback to broadcast to paired controllers
 pub(super) fn build_mirror(shell: &Shell) -> PlayerMirror {
@@ -26,6 +28,7 @@ pub(super) fn build_mirror(shell: &Shell) -> PlayerMirror {
         liked: shell.current_liked(),
         shuffle: shell.shuffle,
         repeat: shell.repeat,
+        volume: shell.player.volume(),
     }
 }
 
@@ -142,6 +145,15 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
                 shell.start_radio();
             }
         }
+        // the phone's slider says where the volume should end up, and its volume keys move it a step
+        "volume" => {
+            if let Some(level) = value.and_then(|v| v.as_f64()).filter(|v| (0.0..=1.0).contains(v)) {
+                shell.player.set_volume(level as f32);
+                shell.save_volume();
+            }
+        }
+        "volume_up" => nudge_volume(shell, VOLUME_STEP),
+        "volume_down" => nudge_volume(shell, -VOLUME_STEP),
         "sleep_timer" => {
             if let Some(obj) = value.and_then(|v| v.as_object()) {
                 if obj.get("clear").and_then(|v| v.as_bool()) == Some(true) {
@@ -155,6 +167,11 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
         }
         _ => {}
     }
+}
+
+fn nudge_volume(shell: &mut Shell, step: f32) {
+    shell.player.set_volume((shell.player.volume() + step).clamp(0.0, 1.0));
+    shell.save_volume();
 }
 
 // a small pill beside the player pill while a phone and this computer steer one another, the phone's icon and a green or red light, and a click opens that phone

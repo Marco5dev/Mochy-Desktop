@@ -5,6 +5,8 @@ pub mod eq;
 mod output;
 pub mod stream;
 
+pub use output::{devices as output_devices, OutputChoice};
+
 use decode::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -17,6 +19,11 @@ const RING_SECONDS: f32 = 0.5;
 
 // how often the default output is checked, so plugging in headphones moves the sound over
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
+// how often a picked speaker that's unplugged is looked for again, listing every speaker is slow on some systems
+const PICKED_CHECK: Duration = Duration::from_secs(10);
+
+// a speaker the system hasn't asked for sound in this long is treated as gone and opened again
+const SPEAKER_SILENT: Duration = Duration::from_secs(4);
 
 // what the symphonia decoder opened, written once per track for the stream info sheet
 #[derive(Clone, Debug, Default)]
@@ -60,6 +67,8 @@ pub(crate) struct Shared {
     pub crossfade_ms: AtomicU32,
     // the sound output went away (unplugged, switched off), so the player opens it again
     pub lost: AtomicBool,
+    // counts the speaker's calls for sound, a count that stops moving means the system quietly stopped playing us
+    pub beats: AtomicU64,
     pub error: Mutex<Option<String>>,
     pub decoded: Mutex<DecodedMeta>,
     pub eq: eq::EqControl,
@@ -79,6 +88,7 @@ impl Default for Shared {
             switched: AtomicBool::new(false),
             crossfade_ms: AtomicU32::new(0),
             lost: AtomicBool::new(false),
+            beats: AtomicU64::new(0),
             error: Mutex::new(None),
             decoded: Mutex::new(DecodedMeta::default()),
             eq: eq::EqControl::default(),
@@ -111,6 +121,11 @@ pub struct Player {
     volume: f32,
     eq: eq::EqSettings,
     device_checked: Instant,
+    // the speaker's beat count last seen and when it last moved
+    heard: (u64, Instant),
+    // the speaker picked on the device output page, none follows the system's default
+    preferred: Option<String>,
+    picked_checked: Instant,
 }
 
 impl Default for Player {
@@ -130,7 +145,26 @@ impl Player {
             volume: 1.0,
             eq: eq::EqSettings::default(),
             device_checked: Instant::now(),
+            heard: (0, Instant::now()),
+            preferred: None,
+            picked_checked: Instant::now(),
         }
+    }
+
+    // plays on this speaker from now on, the song carrying on from where it was, and none goes back to the system's default
+    pub fn set_output(&mut self, preferred: Option<String>) {
+        if self.preferred == preferred {
+            return;
+        }
+        self.preferred = preferred;
+        if self.output.is_some() {
+            self.reopen();
+        }
+    }
+
+    // the speaker in use right now, the stream info and the device output page say it
+    pub fn output_id(&self) -> Option<String> {
+        self.output.as_ref().and_then(|o| o.device.as_ref()).map(|d| d.to_string())
     }
 
     // starts a downloaded (or downloading) song from the top, and loudness_db is youtube's measure used to even songs out
@@ -157,10 +191,10 @@ impl Player {
         if let Ok(mut e) = self.shared.error.lock() {
             *e = None;
         }
+        self.let_go(Some(&song.source));
         let duration = song.duration;
         self.shared.paused.store(false, Ordering::Release);
         self.shared.switched.store(false, Ordering::Release);
-        self.queued = None;
         self.send(Command::Load { buffer: song.source.clone(), gain: song.gain, duration });
         self.current = Some(song);
     }
@@ -190,9 +224,25 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
-        self.current = None;
-        self.queued = None;
+        self.let_go(None);
         self.send(Command::Stop);
+    }
+
+    // drops the playing and queued songs and stops their downloads, so the decoder is never left waiting on a song nobody wants
+    fn let_go(&mut self, keep: Option<&Arc<StreamBuffer>>) {
+        for song in [self.current.take(), self.queued.take()].into_iter().flatten() {
+            if keep.is_none_or(|k| !Arc::ptr_eq(k, &song.source)) {
+                song.source.abandon();
+            }
+        }
+    }
+
+    // throws away the speaker and the decoder, and the next song opens new ones the way reopening the app would
+    pub fn reset(&mut self) {
+        self.stop();
+        self.shared = self.fresh_shared();
+        self.commands = None;
+        self.output = None;
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -277,29 +327,44 @@ impl Player {
         message.or_else(|| failed_download.then(|| "Couldn't play this song. Check your connection and try again.".to_string()))
     }
 
-    // opens the sound output again when it went away or the system's default output changed, true when it did
+    // opens the sound output again when it went away, went quiet or the system's default output changed, true when it did
     pub fn keep_output_alive(&mut self) -> bool {
         if self.output.is_none() {
             return false;
         }
-        let lost = self.shared.lost.load(Ordering::Acquire);
+        let lost = self.shared.lost.load(Ordering::Acquire) || self.speaker_went_quiet();
         let moved = !lost && self.device_checked.elapsed() >= DEVICE_CHECK && {
             self.device_checked = Instant::now();
-            let now = output::default_device();
-            now.is_some() && self.output.as_ref().and_then(|o| o.device.clone()) != now
+            self.should_move()
         };
         if !lost && !moved {
             return false;
         }
+        self.reopen()
+    }
+
+    // the speaker in use isn't the right one, the picked one is plugged back in, or nothing is picked and the system's default changed
+    fn should_move(&mut self) -> bool {
+        let current = self.output_id();
+        if let Some(picked) = self.preferred.clone() {
+            if current.as_deref() == Some(picked.as_str()) {
+                return false;
+            }
+            if self.picked_checked.elapsed() >= PICKED_CHECK {
+                self.picked_checked = Instant::now();
+                if output::has_device(&picked) {
+                    return true;
+                }
+            }
+        }
+        let now = output::default_device().map(|d| d.to_string());
+        now.is_some() && current != now
+    }
+
+    // the speaker opened again from scratch, with the song and the one queued after it carrying on where they were
+    fn reopen(&mut self) -> bool {
         let at = self.position();
-        let paused = self.paused();
-        // a fresh shared block, so the old decoder thread winding down can't touch the new one's numbers
-        let fresh = Arc::new(Shared::default());
-        fresh.paused.store(paused, Ordering::Release);
-        fresh.gain.store(self.volume.to_bits(), Ordering::Release);
-        fresh.crossfade_ms.store(self.shared.crossfade_ms.load(Ordering::Acquire), Ordering::Release);
-        fresh.eq.set(self.eq.clone());
-        self.shared = fresh;
+        self.shared = self.fresh_shared();
         self.commands = None;
         self.output = None;
         if self.ensure_output().is_err() {
@@ -313,6 +378,26 @@ impl Player {
             self.send(Command::Queue { buffer: next.source, gain: next.gain, duration: next.duration });
         }
         true
+    }
+
+    // the system stopped asking for sound without any error, which some wakes and output switches do, and every song would then sit at zero
+    fn speaker_went_quiet(&mut self) -> bool {
+        let beats = self.shared.beats.load(Ordering::Relaxed);
+        if beats != self.heard.0 {
+            self.heard = (beats, Instant::now());
+            return false;
+        }
+        self.heard.1.elapsed() >= SPEAKER_SILENT
+    }
+
+    // a new shared block keeping the volume, pause, crossfade and eq, so an old decoder thread winding down can't touch the new one's numbers
+    fn fresh_shared(&self) -> Arc<Shared> {
+        let fresh = Arc::new(Shared::default());
+        fresh.paused.store(self.paused(), Ordering::Release);
+        fresh.gain.store(self.volume.to_bits(), Ordering::Release);
+        fresh.crossfade_ms.store(self.shared.crossfade_ms.load(Ordering::Acquire), Ordering::Release);
+        fresh.eq.set(self.eq.clone());
+        fresh
     }
 
     fn send(&self, command: Command) {
@@ -329,7 +414,7 @@ impl Player {
         let (send, receive) = mpsc::channel();
         let shared = self.shared.clone();
         let mut producer = None;
-        let output = output::open(shared.clone(), |rate, channels| {
+        let output = output::open(shared.clone(), self.preferred.as_deref(), |rate, channels| {
             let capacity = ((rate as f32 * RING_SECONDS) as usize * channels).max(4096);
             let (p, c) = rtrb::RingBuffer::new(capacity);
             producer = Some(p);
@@ -344,6 +429,7 @@ impl Player {
         self.commands = Some(send);
         self.output = Some(output);
         self.device_checked = Instant::now();
+        self.heard = (self.shared.beats.load(Ordering::Relaxed), Instant::now());
         Ok(())
     }
 }

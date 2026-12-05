@@ -419,8 +419,8 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     } else {
         ui.render(scene, text_system, close.opacity(corner_alpha), Rect::new(24.0, 24.0, 36.0, 36.0));
     }
-    // the speaker hides while a phone is steered, since its volume is this computer's and not the phone's
-    let speaker = shell.steered().is_none().then(|| volume::control(shell, ui, anim));
+    // while a phone is steered the speaker moves the phone's volume, and hides for an older phone that doesn't say its volume
+    let speaker = shell.steered().is_none_or(|r| r.volume.is_some()).then(|| volume::control(shell, ui, anim));
     let corner = corner_buttons(shell, ui, speaker).opacity(corner_alpha);
     ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 24.0 - CORNER_HEIGHT, 196.0, CORNER_HEIGHT));
 }

@@ -13,6 +13,13 @@ const OPEN_HEIGHT: f32 = 168.0;
 // how long the pill stays open after the last touch before it folds back into the speaker
 const FOLD_AFTER: f32 = 2.2;
 
+// a drag on a steered phone's volume goes over this often, so it isn't a request every frame
+const SEND_EVERY: f32 = 0.12;
+// the dragged level stays on the slider this long after letting go, until the phone's own answer catches up
+const HOLD_WANTED: f32 = 1.5;
+// the device output page's flat bar
+const BAR_HEIGHT: f32 = 22.0;
+
 #[derive(Default)]
 pub(crate) struct VolumeUi {
     open: bool,
@@ -25,6 +32,12 @@ pub(crate) struct VolumeUi {
     unsaved: bool,
     // the saved volume has been read once, after that this window's own changes win over late settings replies
     restored: bool,
+    // where a steered phone's volume was dragged to, when it last went over, and how long to keep showing it
+    wanted: Option<f32>,
+    sent_at: f32,
+    wanted_until: f32,
+    // the device output page's bar moved in this drag, kept apart from the pill so neither settles the other's drag
+    bar_unsaved: bool,
 }
 
 impl Shell {
@@ -42,6 +55,40 @@ impl Shell {
         self.settings.player_volume = self.player.volume() as f64;
         self.backend.update_settings(self.settings.clone());
     }
+
+    // the level the slider shows, a steered phone's when it says, otherwise this computer's
+    pub(crate) fn shown_volume(&self) -> f32 {
+        match self.steered().and_then(|r| r.volume) {
+            Some(theirs) => self.volume.wanted.unwrap_or(theirs),
+            None => self.player.volume(),
+        }
+    }
+
+    // moves this computer's volume, or the steered phone's a few times a second while the drag goes on
+    fn move_volume(&mut self, level: f32, now: f32) {
+        if self.steered().and_then(|r| r.volume).is_none() {
+            self.player.set_volume(level);
+            return;
+        }
+        self.volume.wanted = Some(level);
+        self.volume.wanted_until = now + HOLD_WANTED;
+        if now - self.volume.sent_at >= SEND_EVERY {
+            self.volume.sent_at = now;
+            self.backend.link_remote_set("volume", serde_json::json!(level));
+        }
+    }
+
+    // a finished drag, the last spot goes to the phone, and this computer's own level is saved
+    fn settle_volume(&mut self, now: f32) {
+        match self.volume.wanted.filter(|_| self.steered().is_some()) {
+            Some(level) => {
+                self.volume.sent_at = now;
+                self.volume.wanted_until = now + HOLD_WANTED;
+                self.backend.link_remote_set("volume", serde_json::json!(level));
+            }
+            None => self.save_volume(),
+        }
+    }
 }
 
 // the speaker or the open pill, plus the level as a percentage beside it while it's open
@@ -56,19 +103,21 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
         shell.volume.open = false;
     }
     if ui.input.pressed && ui.hovered(me) {
-        shell.volume.nudge = if shell.volume.open { None } else { pointer_y.map(|y| (y, shell.player.volume())) };
+        shell.volume.nudge = if shell.volume.open { None } else { pointer_y.map(|y| (y, shell.shown_volume())) };
         shell.volume.open = true;
     }
     if dragging {
         if let Some(level) = dragged_level(ui, me, shell.volume.nudge, pointer_y) {
-            if (level - shell.player.volume()).abs() > 0.001 {
-                shell.player.set_volume(level);
+            if (level - shell.shown_volume()).abs() > 0.001 {
+                shell.move_volume(level, now);
                 shell.volume.unsaved = true;
             }
         }
     } else if shell.volume.unsaved {
         shell.volume.unsaved = false;
-        shell.save_volume();
+        shell.settle_volume(now);
+    } else if now > shell.volume.wanted_until {
+        shell.volume.wanted = None;
     }
     if dragging || (shell.volume.open && ui.pointer_in(me)) {
         shell.volume.touched_at = now;
@@ -77,7 +126,7 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
         shell.volume.open = false;
     }
 
-    let level = shell.player.volume();
+    let level = shell.shown_volume();
     let t = ui.anim(sub(me, 20), if shell.volume.open { 1.0 } else { 0.0 }, if animate && !reopened { 0.34 } else { 0.0 }, Curve::Ios);
     let held = ui.anim(sub(me, 21), if dragging { 1.0 } else { 0.0 }, 0.2, Curve::Ease);
     let lit = hover(ui, me);
@@ -101,6 +150,43 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
         .align_center()
         .child_if(t > 0.01, || text(percent, bold(15.0, Color::WHITE.with_alpha(0.7 * t))))
         .child(pill)
+}
+
+// the same volume as a flat bar on the device output page, the level goes right under the pointer
+pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let me = id("po-volume");
+    let now = ui.time();
+    if ui.dragging(me) {
+        let spot = ui.rect(me).zip(ui.input.pointer).map(|(r, (x, _))| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0));
+        if let Some(level) = spot.filter(|l| (l - shell.shown_volume()).abs() > 0.001) {
+            shell.move_volume(level, now);
+            shell.volume.bar_unsaved = true;
+        }
+    } else if shell.volume.bar_unsaved {
+        shell.volume.bar_unsaved = false;
+        shell.settle_volume(now);
+    } else if now > shell.volume.wanted_until {
+        shell.volume.wanted = None;
+    }
+    let level = shell.shown_volume();
+    let lit = hover(ui, me);
+    let speaker = if level <= 0.001 { "mute" } else { "volume" };
+    row()
+        .w_full()
+        .gap(10.0)
+        .align_center()
+        .child(icon(speaker, 14.0, Color::WHITE.with_alpha(0.7)))
+        .child(
+            div()
+                .id(me)
+                .grow(1.0)
+                .h(BAR_HEIGHT)
+                .radius(BAR_HEIGHT * 0.5)
+                .clip()
+                .bg(Color::WHITE.with_alpha(0.12 + 0.05 * lit))
+                .child(div().absolute(Some(0.0), None, Some(0.0), Some(0.0)).w_pct(level).bg(Color::WHITE.with_alpha(0.85))),
+        )
+        .child(text(format!("{}%", (level * 100.0).round() as i32), bold(12.5, Color::WHITE.with_alpha(0.7))).w(38.0))
 }
 
 // true while the pill is open, so the corner buttons stay up around it
