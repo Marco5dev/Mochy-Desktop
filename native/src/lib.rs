@@ -1298,6 +1298,8 @@ mod diag {
 
     pub fn init() {
         let p = path();
+        // the last run's log stays beside the new one, since reopening the app is what people do right after something went wrong
+        let _ = fs::rename(p, p.with_file_name("mochy.prev.log"));
         let header = format!("mochy {} ({}/{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
         let _ = fs::write(p, header);
         let prev = std::panic::take_hook();

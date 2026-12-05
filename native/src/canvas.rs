@@ -982,8 +982,9 @@ fn cache_clip_ffmpeg(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
     let dir = dest.parent()?.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
     let tmp = dest.with_extension("tmp.mp4");
+    // a stalled read gives up after 15 seconds, or it holds one of the backend's few blocking threads for good, and those also look up every server's address
     let status = quiet(Command::new(ffmpeg))
-        .args(["-y", "-loglevel", "error", "-i", url, "-t", &seconds.to_string(), "-an", "-c:v", "copy", "-movflags", "+faststart"])
+        .args(["-y", "-loglevel", "error", "-rw_timeout", "15000000", "-i", url, "-t", &seconds.to_string(), "-an", "-c:v", "copy", "-movflags", "+faststart"])
         .arg(&tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

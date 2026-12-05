@@ -20,6 +20,18 @@ const AUTOPLAY_AHEAD: usize = 3;
 // autoplay gives up after this many answers in a row brought nothing new
 const AUTOPLAY_MISSES: u8 = 3;
 
+// songs that may fail one after another before playback stops instead of skipping on, the same limit as the phone
+const FAILURES_BEFORE_STOP: u8 = 3;
+
+// from this many failures in a row it's likely the speaker or the connection and not the songs, so both start fresh
+const FAILURES_BEFORE_FRESH_START: u8 = 2;
+
+// a song still waiting on its link gets at least this long, since the backend gives up by itself a little sooner and says why
+const LINK_WAIT_SECS: f32 = 40.0;
+
+// a song that played this far proves the speaker and the connection work again
+const PLAYING_AGAIN_SECS: f64 = 2.0;
+
 // youtube's radio for a song, and where its next page starts
 #[derive(Clone, Default)]
 pub(crate) struct Radio {
@@ -42,6 +54,8 @@ pub(crate) struct PlayQueue {
     pub misses: u8,
     // where the playhead last moved and when, to notice a song that silently stopped
     pub stall: Option<(f64, f32)>,
+    // songs that failed one after another, back to zero once one really plays
+    pub failures: u8,
 }
 
 impl Shell {
@@ -476,6 +490,8 @@ impl Shell {
                     let duration = song.duration.or(listed(self)).unwrap_or(0.0);
                     self.stream_meta = Some(song.meta);
                     self.player.load(song.buffer, duration, loudness);
+                    // the stall clock starts over now the song is here, so the wait for its link isn't counted twice
+                    self.play.stall = None;
                 }
                 Err(message) => self.playback_failed(message),
             }
@@ -553,7 +569,8 @@ impl Shell {
         }
         let (seed, continuation) = match &self.play.radio {
             Some(Radio { seed, continuation: Some(c) }) => (seed.clone(), Some(c.clone())),
-            _ => match self.queue.last() {
+            // a phone's file or one on this computer has no youtube radio, so the last youtube song in the queue seeds it
+            _ => match self.queue.iter().rev().find(|s| s.source.is_none()) {
                 Some(last) => (last.id.clone(), None),
                 None => return,
             },
@@ -627,6 +644,9 @@ impl Shell {
         self.prefetch_next();
         self.keep_queue_full();
         self.watch_stall(now);
+        if self.play.failures > 0 && self.player.position() > PLAYING_AGAIN_SECS {
+            self.play.failures = 0;
+        }
         let (position, duration, playing) = (self.player.position(), self.player.duration(), self.playing());
         self.integrations.tick(&self.backend, &self.settings, self.current.as_ref(), position, duration, playing, now);
     }
@@ -674,6 +694,8 @@ impl Shell {
             return;
         }
         let timeout = pref_f32(&self.settings, &["playback", "skipTimeoutSecs"], 12.0).clamp(5.0, 60.0);
+        // without this a slow answer from youtube got the song skipped before the backend could even say why
+        let timeout = if self.player.has_song() { timeout } else { timeout.max(LINK_WAIT_SECS) };
         let at = self.player.position();
         match self.play.stall {
             Some((was, since)) if (at - was).abs() < 0.01 => {
@@ -687,21 +709,37 @@ impl Shell {
         }
     }
 
-    // a song that couldn't play, the popup says so and the next song starts unless people asked otherwise
+    // a song that couldn't play, the popup says so and the next song starts, unless people asked otherwise or the last few failed too
     pub(crate) fn playback_failed(&mut self, message: String) {
-        let title = self.current.as_ref().map_or("This song".to_string(), |s| s.title.clone());
+        let (title, song_id) = self.current.as_ref().map_or_else(|| ("This song".to_string(), String::new()), |s| (s.title.clone(), s.id.clone()));
+        crate::diag::log(&format!("couldn't play {song_id}: {message}"));
         self.player.stop();
         self.play.want_now = None;
+        self.play.failures = self.play.failures.saturating_add(1);
+        if self.play.failures >= FAILURES_BEFORE_FRESH_START {
+            self.start_fresh();
+        }
+        // a run of failures is bigger than any one song, so playback stops here instead of skipping through the whole queue
+        let in_a_row = self.play.failures >= FAILURES_BEFORE_STOP;
         // a broken sound output fails every song the same way, so skipping ahead would only fail through the whole queue
-        let auto_skip = !pref_bool(&self.settings, &["playback", "disableAutoSkip"], false) && !is_output_error(&message);
+        let auto_skip = !in_a_row && !pref_bool(&self.settings, &["playback", "disableAutoSkip"], false) && !is_output_error(&message);
+        self.alert_song = Some(self.index);
         if auto_skip && self.index + 1 < self.queue.len() {
             self.alert = Some(Alert::problem(format!("Skipped \u{201c}{title}\u{201d}"), format!("{message} The next song is playing instead."), vec![AlertAction::Retry, AlertAction::Dismiss]));
-            self.alert_song = Some(self.index);
             self.play_index(self.index + 1);
         } else {
+            let message = if in_a_row { format!("{message} The last few songs didn't play either, so playback stopped here instead of skipping on.") } else { message };
             self.alert = Some(Alert::problem(format!("Couldn't play \u{201c}{title}\u{201d}"), message, vec![AlertAction::Skip, AlertAction::Retry]));
-            self.alert_song = Some(self.index);
         }
+    }
+
+    // what reopening the app used to fix, a new speaker and decoder, new connections to youtube and no song fetched early over the old ones
+    fn start_fresh(&mut self) {
+        self.player.reset();
+        self.backend.recover();
+        self.play.want_next = None;
+        self.play.queued_id = None;
+        self.queued_stream_meta = None;
     }
 
     // what the popup's buttons do for a song that failed
@@ -711,6 +749,8 @@ impl Shell {
         match action {
             AlertAction::Retry => {
                 if let Some(i) = song.filter(|i| *i < self.queue.len()) {
+                    // people reach for this when things feel stuck, so it starts everything fresh like reopening the app did
+                    self.start_fresh();
                     self.start_index(i, true);
                 }
             }

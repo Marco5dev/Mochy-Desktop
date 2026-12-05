@@ -16,6 +16,8 @@ struct Bytes {
     total: Option<u64>,
     done: bool,
     failed: bool,
+    // the player moved on, so the download stops and a decoder waiting on it lets go
+    dropped: bool,
 }
 
 enum Backing {
@@ -67,9 +69,28 @@ impl StreamBuffer {
         if let Backing::Memory { bytes, arrived } = &self.backing {
             if let Ok(mut b) = bytes.lock() {
                 b.done = true;
-                b.failed = !ok;
+                b.failed = !ok || b.dropped;
             }
             arrived.notify_all();
+        }
+    }
+
+    // nobody wants this song any more, without it a decoder stuck waiting on a slow download ignores every song after it
+    pub fn abandon(&self) {
+        if let Backing::Memory { bytes, arrived } = &self.backing {
+            if let Ok(mut b) = bytes.lock() {
+                b.dropped = true;
+                b.done = true;
+                b.failed = true;
+            }
+            arrived.notify_all();
+        }
+    }
+
+    pub fn dropped(&self) -> bool {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => bytes.lock().map(|b| b.dropped).unwrap_or(true),
+            Backing::File { .. } => false,
         }
     }
 
@@ -227,6 +248,23 @@ mod tests {
         t.join().unwrap();
         assert_eq!(all, b"abcdef");
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 4);
+    }
+
+    #[test]
+    fn abandoning_wakes_a_read_still_waiting() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(6);
+        let player = buffer.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            player.abandon();
+        });
+        let mut reader = Reader::new(buffer.clone());
+        let mut byte = [0u8; 1];
+        assert!(reader.read(&mut byte).is_err());
+        t.join().unwrap();
+        buffer.finish(true);
+        assert!(buffer.failed() && buffer.dropped());
     }
 
     #[test]

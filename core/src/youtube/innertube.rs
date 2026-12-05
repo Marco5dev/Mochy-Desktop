@@ -16,6 +16,8 @@ use tokio::sync::RwLock;
 pub struct InnerTube {
     pub http: Client,
     pub stream_http: Client,
+    // playback's own connections, swapped for new ones when songs keep failing, the way reopening the app would
+    playback: std::sync::RwLock<Client>,
     visitor_data: RwLock<Option<String>>,
     stream_cache: RwLock<HashMap<String, StreamInfo>>,
     proxy_port: RwLock<u16>,
@@ -36,10 +38,38 @@ impl InnerTube {
         Arc::new(Self {
             http,
             stream_http,
+            playback: std::sync::RwLock::new(Self::playback_client().expect("Failed to create playback HTTP client")),
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
             proxy_port: RwLock::new(0),
         })
+    }
+
+    // the same settings as http, kept apart so starting playback fresh never cuts off lyrics, covers or pages mid answer
+    fn playback_client() -> reqwest::Result<Client> {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+    }
+
+    // what playback asks youtube through right now, a clone is only a handle to the shared connections
+    pub fn play_http(&self) -> Client {
+        match self.playback.read() {
+            Ok(client) => client.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    // what reopening the app gives playback, new connections, a new visitor id and no remembered song links
+    pub async fn recover(&self) {
+        if let Ok(fresh) = Self::playback_client() {
+            if let Ok(mut client) = self.playback.write() {
+                *client = fresh;
+            }
+        }
+        self.reset_visitor_data().await;
+        self.stream_cache.write().await.clear();
     }
 
     pub async fn set_proxy_port(&self, port: u16) {
@@ -67,7 +97,7 @@ impl InnerTube {
 
     async fn fetch_visitor_data(&self) -> Option<String> {
         let resp = self
-            .http
+            .play_http()
             .get("https://music.youtube.com/sw.js_data")
             .header("User-Agent", YouTubeClient::WEB_USER_AGENT)
             .send()
@@ -90,6 +120,18 @@ impl InnerTube {
         &self,
         endpoint: &str,
         client: &YouTubeClient,
+        body: Value,
+        query: &[(&str, &str)],
+    ) -> Result<Json, String> {
+        self.post_with(&self.http, endpoint, client, body, query).await
+    }
+
+    // the same ask over a chosen set of connections, so playback can use its own
+    async fn post_with(
+        &self,
+        http: &Client,
+        endpoint: &str,
+        client: &YouTubeClient,
         mut body: Value,
         query: &[(&str, &str)],
     ) -> Result<Json, String> {
@@ -110,8 +152,7 @@ impl InnerTube {
             );
         }
 
-        let mut req = self
-            .http
+        let mut req = http
             .post(&url)
             .header("Content-Type", "application/json")
             .header("User-Agent", client.user_agent)
@@ -1171,7 +1212,8 @@ impl InnerTube {
     // one client's player answer, or youtube's reason when it won't play the song for that client
     async fn player(&self, client: &YouTubeClient, video_id: &str) -> Result<Json, String> {
         let response = self
-            .post(
+            .post_with(
+                &self.play_http(),
                 "player",
                 client,
                 json!({
@@ -1198,7 +1240,7 @@ impl InnerTube {
             _ => (2 * 1024 * 1024, false),
         };
         let mut req = self
-            .http
+            .play_http()
             .get(&info.url)
             .header("Range", format!("bytes={}-{}", byte, byte))
             .timeout(Duration::from_secs(8));
@@ -1218,7 +1260,7 @@ impl InnerTube {
         }
         let end = init_end.filter(|&e| (32..=65_535).contains(&e)).unwrap_or(4095);
         let mut req = self
-            .http
+            .play_http()
             .get(&info.url)
             .header("Range", format!("bytes=0-{}", end))
             .timeout(Duration::from_secs(8));
@@ -1275,7 +1317,7 @@ impl InnerTube {
             })
             .collect();
 
-        // aac in mp4 first, since the player's decoder can't play webm
+        // aac in mp4 wins whenever there is one, and webm opus is only the fallback for a client that offers no mp4
         audio.sort_by_key(|f| {
             let is_mp4 = f
                 .get("mimeType")
@@ -1903,4 +1945,28 @@ fn split_artists(raw: &str) -> Vec<String> {
         .map(fold_match)
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
+    #[tokio::test]
+    #[ignore]
+    async fn live_stream_link_after_a_fresh_start() {
+        let innertube = InnerTube::new();
+        let id = "dQw4w9WgXcQ";
+        innertube.stream(id, false).await.expect("a link before starting fresh");
+        assert!(innertube.cached_stream(id).await.is_some());
+        innertube.recover().await;
+        assert!(innertube.cached_stream(id).await.is_none());
+        let info = innertube.stream(id, false).await.expect("a link after starting fresh");
+        let mut first_bytes = innertube.play_http().get(&info.url).header("Range", "bytes=0-1023");
+        for (k, v) in &info.headers {
+            first_bytes = first_bytes.header(k, v);
+        }
+        let answer = first_bytes.send().await.expect("the song's first bytes");
+        assert_eq!(answer.status().as_u16(), 206);
+    }
 }
