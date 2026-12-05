@@ -229,6 +229,9 @@ pub struct PlayerMirror {
     // this computer's own volume, 0 to 1, so a steering phone's slider starts where it really is
     #[serde(default = "full_volume")]
     pub volume: f32,
+    // the stream info cards for the song playing here, ready to show on a steering phone as they are
+    #[serde(default)]
+    pub stream: Option<Value>,
 }
 
 fn full_volume() -> f32 {
@@ -277,6 +280,8 @@ pub struct RemoteView {
     pub repeat: i64,
     // the phone's media volume, 0 to 1, none from a phone too old to say
     pub volume: Option<f32>,
+    // the stream info cards the phone worked out for its song, shown here as they came
+    pub stream: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -779,6 +784,9 @@ impl LinkHub {
         });
         if let Some(song) = &mirror.song {
             out["song"] = song_to_wire(song, art);
+        }
+        if let Some(stream) = &mirror.stream {
+            out["stream"] = stream.clone();
         }
         out
     }
@@ -1959,6 +1967,7 @@ impl LinkHub {
             shuffle: false,
             repeat: 0,
             volume: None,
+            stream: None,
         };
         *self.remote.write().await = Some(view);
         *self.followed.lock().await = None;
@@ -2040,6 +2049,7 @@ impl LinkHub {
                 view.shuffle = now.get("shuffle").and_then(|v| v.as_bool()).unwrap_or(false);
                 view.repeat = now.get("repeat").and_then(|v| v.as_i64()).unwrap_or(0);
                 view.volume = now.get("volume").and_then(|v| v.as_f64()).map(|v| (v as f32).clamp(0.0, 1.0));
+                view.stream = now.get("stream").filter(|s| s.is_object()).cloned();
                 view.song = now.get("song").and_then(song_from_wire);
                 view.playing = now.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
                 view.position = now.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;

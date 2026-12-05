@@ -71,7 +71,7 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui, page: Page, song: &SongItem) {
                 shell.sheet.set_page(Page::AboutSong);
                 return;
             }
-            if ui.clicked(id("sd-stream-row")) && shell.stream_meta.is_some() {
+            if ui.clicked(id("sd-stream-row")) && has_stream(shell.steered().is_some(), &steered_stream(shell, song), &shell.stream_meta) {
                 shell.sheet.set_page(Page::StreamInfo);
                 return;
             }
@@ -148,14 +148,35 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, page: Page, song: &SongI
     let stream_meta = shell.stream_meta.clone();
     let audio_stats = shell.player.stats();
     let normalize = shell.settings.normalize_volume;
+    let steered = steered_stream(shell, song);
+    let shell_steering = shell.steered().is_some();
     let mut covers = shell.covers(scale);
     match page {
-        Page::SongDetails => build_details(ui, &mut covers, song, &about, source, stream_meta.is_some(), show_back),
+        Page::SongDetails => build_details(ui, &mut covers, song, &about, source, has_stream(shell_steering, &steered, &stream_meta), show_back),
         Page::AboutSong => build_about(ui, &mut covers, song, &about, source),
         Page::AboutSource => build_about_source(ui, &about, source),
-        Page::StreamInfo => build_stream(ui, &mut covers, song, stream_meta.as_ref(), audio_stats.as_ref(), normalize),
+        Page::StreamInfo => match &steered {
+            Some((phone, stream)) => build_remote_stream(ui, &mut covers, song, phone, stream),
+            None => build_stream(ui, &mut covers, song, stream_meta.as_ref(), audio_stats.as_ref(), normalize),
+        },
         _ => (Vec::new(), 120.0),
     }
+}
+
+// this computer's own stream info is about its paused song while a phone is steered, so only the phone's counts then
+fn has_stream(steering: bool, steered: &Option<(String, serde_json::Value)>, own: &Option<StreamMeta>) -> bool {
+    if steering {
+        steered.is_some()
+    } else {
+        own.is_some()
+    }
+}
+
+// while a phone is steered the song plays there, so its stream info is the one the phone sent for this song
+fn steered_stream(shell: &Shell, song: &SongItem) -> Option<(String, serde_json::Value)> {
+    let remote = shell.steered()?;
+    let stream = remote.stream.as_ref().filter(|s| s.get("songId").and_then(|v| v.as_str()) == Some(song.id.as_str()))?;
+    Some((remote.name.clone(), stream.clone()))
 }
 
 fn song_header<'a>(covers: &mut Covers<'_>, song: &SongItem) -> El<'a> {
@@ -552,16 +573,47 @@ fn build_stream<'a>(
                 .child(text(quality_sub, font(12.0, MUTED))),
         );
 
-    let nerds = row()
+    let cards = build_stat_cards(song, meta, stats, normalize).into_iter().map(|(title, lines)| (title, lines.into_iter().map(|(l, v)| (l.to_string(), v)).collect())).collect();
+    let body = vec![head(ui, "Stream info"), song_header(covers, song), provider_card, nerds_divider(), card_stack(cards)];
+    (body, 540.0)
+}
+
+// a steered phone's stream info, the cards it worked out itself shown as they came
+fn build_remote_stream<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &SongItem, phone: &str, stream: &serde_json::Value) -> (Vec<El<'a>>, f32) {
+    let provider = stream.get("provider").and_then(|v| v.as_str()).unwrap_or("its own player");
+    let from = format!("Playing on {phone} from {provider}");
+    let cards = stream
+        .get("cards")
+        .and_then(|c| c.as_array())
+        .map(|list| {
+            list.iter()
+                .map(|card| {
+                    let title = card.get("title").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    let lines = card.get("lines").and_then(|l| l.as_array()).map(|lines| {
+                        lines.iter().filter_map(|line| Some((line.get(0)?.as_str()?.to_string(), line.get(1)?.as_str()?.to_string()))).collect()
+                    });
+                    (title, lines.unwrap_or_default())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = vec![head(ui, "Stream info"), song_header(covers, song), text(from, font(12.5, MUTED)).px(4.0), nerds_divider(), card_stack(cards)];
+    (body, 540.0)
+}
+
+fn nerds_divider<'a>() -> El<'a> {
+    row()
         .w_full()
         .gap(10.0)
         .py(4.0)
         .align_center()
         .child(div().grow(1.0).h(1.0).bg(LINE))
         .child(text("STATS FOR NERDS", bold(9.5, MUTED).tracking(0.28)))
-        .child(div().grow(1.0).h(1.0).bg(LINE));
+        .child(div().grow(1.0).h(1.0).bg(LINE))
+}
 
-    let cards = build_stat_cards(song, meta, stats, normalize);
+// the cards one under the other with a short joint between them, each a title and its label and value lines
+fn card_stack<'a>(cards: Vec<(String, Vec<(String, String)>)>) -> El<'a> {
     let mut stack = col().w_full();
     for (idx, (title, lines)) in cards.into_iter().enumerate() {
         if idx > 0 {
@@ -587,9 +639,19 @@ fn build_stream<'a>(
         }
         stack = stack.child(card);
     }
+    stack
+}
 
-    let body = vec![head(ui, "Stream info"), song_header(covers, song), provider_card, nerds, stack];
-    (body, 540.0)
+// the stream info for the song playing here as plain cards, so a steering phone shows the same thing this computer's sheet does
+pub(super) fn stream_wire(shell: &Shell) -> Option<serde_json::Value> {
+    let song = shell.current.as_ref()?;
+    let meta = shell.stream_meta.as_ref()?;
+    let stats = shell.player.stats();
+    let cards: Vec<serde_json::Value> = build_stat_cards(song, Some(meta), stats.as_ref(), shell.settings.normalize_volume)
+        .into_iter()
+        .map(|(title, lines)| json!({ "title": title, "lines": lines.into_iter().map(|(label, value)| json!([label, value])).collect::<Vec<_>>() }))
+        .collect();
+    Some(json!({ "songId": song.id, "provider": meta.provider, "from": meta.device, "cards": cards }))
 }
 
 fn build_stat_cards(song: &SongItem, meta: Option<&StreamMeta>, stats: Option<&AudioStats>, normalize: bool) -> Vec<(String, Vec<(&'static str, String)>)> {

@@ -29,6 +29,7 @@ pub(super) fn build_mirror(shell: &Shell) -> PlayerMirror {
         shuffle: shell.shuffle,
         repeat: shell.repeat,
         volume: shell.player.volume(),
+        stream: super::song_details::stream_wire(shell),
     }
 }
 
