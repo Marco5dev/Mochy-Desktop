@@ -6,6 +6,7 @@ pub mod collection;
 pub mod hero;
 pub mod home;
 pub mod library;
+pub mod local;
 pub mod search;
 pub mod sections;
 pub mod shelves;

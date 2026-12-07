@@ -47,6 +47,7 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
         .w_full()
         .child(nav_row(ui, id("nav-home"), if shell.tab == Tab::Home { "homeFilled" } else { "home" }, shell.tab == Tab::Home))
         .child(nav_row(ui, id("nav-library"), if shell.tab == Tab::Library { "libraryFilled" } else { "library" }, shell.tab == Tab::Library))
+        .child(nav_row(ui, id("nav-local"), if shell.tab == Tab::Local { "folderFilled" } else { "folder" }, shell.tab == Tab::Local))
         .child(nav_row(ui, id("nav-search"), if shell.tab == Tab::Search { "searchFilled" } else { "search" }, shell.tab == Tab::Search));
 
     // your playlists join liked here once the native app reads your library

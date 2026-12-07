@@ -908,7 +908,7 @@ pub async fn save_clip(http: &reqwest::Client, name: String, url: String, side: 
             return Some(dest);
         }
         // non-h.264 file landed on disk, keep it only when desktop ffmpeg is around to decode it
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if ffmpeg().is_some() {
             if let Some(dir) = dest.parent() {
                 prune_cache(dir, 24);
@@ -917,12 +917,12 @@ pub async fn save_clip(http: &reqwest::Client, name: String, url: String, side: 
         }
         let _ = std::fs::remove_file(&dest);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let variant = light_variant(http, &url, side).await;
         return tokio::task::spawn_blocking(move || cache_clip_ffmpeg(&name, &variant, seconds)).await.ok().flatten();
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     None
 }
 
@@ -947,9 +947,9 @@ fn cached_clip(name: &str) -> Option<PathBuf> {
         return None;
     }
     // if ffmpeg isn't installed, make sure an old non-h.264 cache file is refreshed instead of silently failing to decode
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let has_ffmpeg = ffmpeg().is_some();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let has_ffmpeg = false;
     if !has_ffmpeg {
         let ok = std::fs::read(&path).ok().is_some_and(|b| video::Mp4Track::parse(&b).is_some());
@@ -961,7 +961,7 @@ fn cached_clip(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn light_variant(http: &reqwest::Client, url: &str, side: u32) -> String {
     if !url.contains(".m3u8") {
         return url.to_string();
@@ -974,7 +974,7 @@ async fn light_variant(http: &reqwest::Client, url: &str, side: u32) -> String {
 }
 
 // desktop fallback for rare non-h.264 or mpeg-ts streams when system ffmpeg happens to be installed
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn cache_clip_ffmpeg(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
     use std::process::{Command, Stdio};
     let ffmpeg = ffmpeg()?;
@@ -1001,13 +1001,13 @@ fn cache_clip_ffmpeg(name: &str, url: &str, seconds: u32) -> Option<PathBuf> {
 }
 
 // optional desktop fallback for rare non-h.264 streams, never required for normal animated covers
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn ffmpeg() -> Option<&'static PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND.get_or_init(find_ffmpeg).as_ref()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn find_ffmpeg() -> Option<PathBuf> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut places: Vec<PathBuf> = Vec::new();
@@ -1046,7 +1046,7 @@ fn quiet(mut command: std::process::Command) -> std::process::Command {
     command
 }
 
-#[cfg(all(not(windows), not(target_os = "android")))]
+#[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
 fn quiet(command: std::process::Command) -> std::process::Command {
     command
 }
@@ -1074,7 +1074,7 @@ fn prune_cache(dir: &std::path::Path, keep: usize) {
 const BG_SIZE: u32 = 128;
 const BG_BLUR: usize = 4;
 const HIBERNATE_AFTER: Duration = Duration::from_secs(2);
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FFMPEG_FRAME_TIME: Duration = Duration::from_micros(41_667);
 
 // plays the looping video as premultiplied rgba in one reused gpu texture using our pure rust h.264 decoder
@@ -1119,7 +1119,7 @@ impl CanvasPlayer {
                 run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
                 return;
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
         });
         Self { song_id, width, height, stop, visible, hibernate_now, background, latest, latest_bg, texture: None, bg_texture: None }
@@ -1317,7 +1317,7 @@ fn run_pure_h264(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[allow(clippy::too_many_arguments)]
 fn run_ffmpeg_pipe(
     clip_path: &PathBuf,

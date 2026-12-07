@@ -587,6 +587,41 @@ impl Shell {
         self.clock_at = now;
     }
 
+    // per-song lyrics timing offset in milliseconds, saved beside the song in the library
+    pub(crate) fn song_lyrics_offset_ms(&self) -> i32 {
+        self.current.as_ref().and_then(|s| self.lyrics_offsets.get(&s.id).copied()).unwrap_or(0)
+    }
+
+    // combined global + per-song lyrics timing offset in milliseconds (positive advances lyrics earlier)
+    pub(crate) fn lyrics_offset_ms(&self) -> i32 {
+        self.settings.lyrics_offset_ms.saturating_add(self.song_lyrics_offset_ms())
+    }
+
+    // the playhead the lyrics view highlights at, shifted by the active timing offset
+    pub(crate) fn lyrics_clock(&self) -> f64 {
+        (self.clock + self.lyrics_offset_ms() as f64 / 1000.0).max(0.0)
+    }
+
+    // seeking by tapping a lyric line undoes the offset so the song lands right on that line
+    pub(crate) fn seek_to_lyric(&mut self, lyric_time: f64) {
+        self.seek((lyric_time - self.lyrics_offset_ms() as f64 / 1000.0).max(0.0));
+    }
+
+    // nudges the current song's lyrics offset by delta_ms, or resets it to 0 when none
+    pub(crate) fn adjust_lyrics_offset(&mut self, delta_ms: Option<i32>) {
+        let Some(song_id) = self.current.as_ref().map(|s| s.id.clone()) else { return };
+        let next = match delta_ms {
+            Some(delta) => self.song_lyrics_offset_ms().saturating_add(delta).clamp(-15_000, 15_000),
+            None => 0,
+        };
+        if next == 0 {
+            self.lyrics_offsets.remove(&song_id);
+        } else {
+            self.lyrics_offsets.insert(song_id.clone(), next);
+        }
+        self.backend.set_lyrics_offset(song_id, next);
+    }
+
     // the player's news since the last frame, a song that finished, moved on by itself or couldn't play, and it runs while the window is hidden too
     pub(crate) fn tick_playback(&mut self, now: f32) {
         self.player.keep_output_alive();

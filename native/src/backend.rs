@@ -135,6 +135,7 @@ pub enum Reply {
     ArtistClip { id: String, clip: Option<PathBuf> },
     SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
     VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    LocalTracks { tracks: Vec<mochy_core::local::LocalTrack>, scanning: bool },
 }
 
 // what came back from the profile list, either the list after a change, a passcode check, or a problem
@@ -244,6 +245,7 @@ enum Request {
     Image { key: String, url: String, width: u32, height: u32, blur: f32, fit: bool },
     Lyrics(SongItem, LyricsPick),
     LyricsScan(SongItem),
+    SetLyricsOffset { song_id: String, offset_ms: i32 },
     Canvas { song: SongItem, high_quality: bool },
     CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
     Stream { song: SongItem, high_quality: bool, fresh: bool },
@@ -270,6 +272,11 @@ enum Request {
     ExportUserData,
     ImportUserData,
     PickMusicFolder,
+    PickLocalFiles,
+    ScanOsLocal,
+    LocalTracks,
+    RemoveLocalFolder(String),
+    RemoveLocalFile(String),
     RescanLocal,
     LinkState,
     LinkOpenPairing,
@@ -301,6 +308,7 @@ enum Request {
     Profile(ProfileEdit),
     Modules,
     ModuleAdd(String),
+    ModulePickFile,
     ModuleSave(Module),
     ModuleRemove(String),
     ArtistClip { id: String, url: String, high_quality: bool },
@@ -387,17 +395,23 @@ impl Backend {
                     // send initial settings and link state right away
                     let initial_settings = library.get_settings().await;
                     let _ = outgoing.send(Reply::Settings(initial_settings.clone()));
+                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
                     let _ = link_outgoing.send(LinkReply::State(link.state().await));
                     wake();
 
-                    // rescan local music folders in the background without blocking startup
+                    // rescan local music folders and imported files in the background without blocking startup
                     {
                         let local_bg = local.clone();
                         let folders = initial_settings.shared_folders.clone();
+                        let files = initial_settings.local_files.clone();
+                        let out_bg = outgoing.clone();
+                        let wk_bg = wake.clone();
                         let req_bg = req_loop.clone();
                         tokio::spawn(async move {
-                            if !folders.is_empty() {
-                                local_bg.rescan(folders).await;
+                            if !folders.is_empty() || !files.is_empty() {
+                                local_bg.rescan(folders, files).await;
+                                let _ = out_bg.send(Reply::LocalTracks { tracks: local_bg.all().await, scanning: false });
+                                wk_bg();
                                 let _ = req_bg.send(Request::LinkState);
                             }
                         });
@@ -449,12 +463,24 @@ impl Backend {
                                             if matches!(pick, LyricsPick::Auto) {
                                                 lyrics.forget(&song_id).await;
                                             }
+                                            // a sidecar .lrc beside a local audio file wins before hitting network providers
+                                            let mut from_local = None;
+                                            if song.source.as_deref() == Some("local") {
+                                                if let Some(lrc) = local.sidecar_lyrics(&song_id).await {
+                                                    if let Some(mut parsed) = mochy_core::lyrics::parser::LyricsParser::parse(&lrc, LyricsProvider::Module) {
+                                                        parsed.provider_name = "Local .lrc".into();
+                                                        from_local = Some(parsed);
+                                                    }
+                                                }
+                                            }
                                             // lyrics modules come before the built-in sources while they're on
-                                            let mut from_module = None;
-                                            for module in mods.read().await.iter().filter(|m| m.enabled && m.has_lyrics()) {
-                                                if let Some(found) = modules::lyrics(&innertube.http, module, &track_of(&song)).await {
-                                                    from_module = Some(found);
-                                                    break;
+                                            let mut from_module = from_local;
+                                            if from_module.is_none() {
+                                                for module in mods.read().await.iter().filter(|m| m.enabled && m.has_lyrics()) {
+                                                    if let Some(found) = modules::lyrics(&innertube.http, module, &track_of(&song)).await {
+                                                        from_module = Some(found);
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             match from_module {
@@ -478,6 +504,13 @@ impl Backend {
                                     let providers = library.get_settings().await.ordered_enabled_providers();
                                     let all = lyrics.all_candidates(LyricsQuery::from_song(&song, None, None), &providers).await;
                                     Some(Reply::LyricsScan { song_id, found: all.iter().map(|c| (c.provider, c.lyrics.sync_raw)).collect() })
+                                }
+                                Request::SetLyricsOffset { song_id, offset_ms } => {
+                                    library.set_lyrics_offset(&song_id, offset_ms).await;
+                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
                                 }
                                 Request::Canvas { song, high_quality } => {
                                     let clip = crate::canvas::song_clip(&innertube.http, &song, high_quality).await;
@@ -636,13 +669,14 @@ impl Backend {
                                 }
                                 Request::GetSettings => Some(Reply::Settings(library.get_settings().await)),
                                 Request::UpdateSettings(settings) => {
-                                    let prev_folders = library.get_settings().await.shared_folders;
+                                    let prev = library.get_settings().await;
                                     let saved = library.update_settings(settings).await;
                                     // a phone this computer steers takes the change too, without holding up the save
                                     let hub = link.clone();
                                     tokio::spawn(async move { hub.follow_settings().await });
-                                    if saved.shared_folders != prev_folders {
-                                        local.rescan(saved.shared_folders.clone()).await;
+                                    if saved.shared_folders != prev.shared_folders || saved.local_files != prev.local_files {
+                                        local.rescan(saved.shared_folders.clone(), saved.local_files.clone()).await;
+                                        let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
                                         let _ = link_outgoing.send(LinkReply::State(link.state().await));
                                     }
                                     Some(Reply::Settings(saved))
@@ -666,6 +700,7 @@ impl Backend {
                                     import_user_data(&library, &outgoing, &lib_outgoing, &wake).await;
                                     None
                                 }
+                                Request::LocalTracks => Some(Reply::LocalTracks { tracks: local.all().await, scanning: false }),
                                 Request::PickMusicFolder => {
                                     if let Some(folder) = crate::system::pick_folder("Add a music folder").await {
                                         let path = folder.to_string_lossy().into_owned();
@@ -673,18 +708,99 @@ impl Backend {
                                         if !s.shared_folders.contains(&path) {
                                             s.shared_folders.push(path);
                                             let saved = library.update_settings(s).await;
-                                            local.rescan(saved.shared_folders.clone()).await;
-                                            let _ = outgoing.send(Reply::Settings(saved));
+                                            let _ = outgoing.send(Reply::Settings(saved.clone()));
+                                            let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: true });
+                                            wake();
+                                            let count = local.rescan(saved.shared_folders.clone(), saved.local_files.clone()).await;
+                                            let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
                                             let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
                                             let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                            let _ = outgoing.send(Reply::Toast(format!("Indexed {count} local tracks.")));
                                             wake();
                                         }
                                     }
                                     None
                                 }
+                                Request::PickLocalFiles => {
+                                    let picked = crate::system::pick_files("Import audio files (plays straight from disk)", "Audio files", mochy_core::local::AUDIO).await;
+                                    if !picked.is_empty() {
+                                        let mut s = library.get_settings().await;
+                                        let mut added = 0usize;
+                                        for p in picked {
+                                            let path = p.to_string_lossy().into_owned();
+                                            if !s.local_files.contains(&path) {
+                                                s.local_files.push(path);
+                                                added += 1;
+                                            }
+                                        }
+                                        if added > 0 {
+                                            let saved = library.update_settings(s).await;
+                                            let _ = outgoing.send(Reply::Settings(saved.clone()));
+                                            let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: true });
+                                            wake();
+                                            local.rescan(saved.shared_folders.clone(), saved.local_files.clone()).await;
+                                            let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
+                                            let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                            let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                            let msg = if added == 1 { "Imported 1 song in-place.".into() } else { format!("Imported {added} songs in-place.") };
+                                            let _ = outgoing.send(Reply::Toast(msg));
+                                            wake();
+                                        }
+                                    }
+                                    None
+                                }
+                                Request::ScanOsLocal => {
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: true });
+                                    let _ = outgoing.send(Reply::Toast("Scanning your device for music...".into()));
+                                    wake();
+                                    let mut s = library.get_settings().await;
+                                    let (found_folders, count) = local.scan_os(s.shared_folders.clone(), s.local_files.clone()).await;
+                                    let mut new_folders = 0usize;
+                                    for f in found_folders {
+                                        if !s.shared_folders.contains(&f) {
+                                            s.shared_folders.push(f);
+                                            new_folders += 1;
+                                        }
+                                    }
+                                    if new_folders > 0 {
+                                        let saved = library.update_settings(s).await;
+                                        let _ = outgoing.send(Reply::Settings(saved));
+                                    }
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
+                                    let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    Some(Reply::Toast(format!("Found {count} local songs.")))
+                                }
+                                Request::RemoveLocalFolder(folder) => {
+                                    let mut s = library.get_settings().await;
+                                    s.shared_folders.retain(|f| f != &folder);
+                                    let saved = library.update_settings(s).await;
+                                    let _ = outgoing.send(Reply::Settings(saved.clone()));
+                                    local.rescan(saved.shared_folders.clone(), saved.local_files.clone()).await;
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
+                                    let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    wake();
+                                    None
+                                }
+                                Request::RemoveLocalFile(file) => {
+                                    let mut s = library.get_settings().await;
+                                    s.local_files.retain(|f| f != &file);
+                                    let saved = library.update_settings(s).await;
+                                    let _ = outgoing.send(Reply::Settings(saved.clone()));
+                                    local.rescan(saved.shared_folders.clone(), saved.local_files.clone()).await;
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
+                                    let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    wake();
+                                    None
+                                }
                                 Request::RescanLocal => {
-                                    let folders = library.get_settings().await.shared_folders;
-                                    let count = local.rescan(folders).await;
+                                    let s = library.get_settings().await;
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: true });
+                                    wake();
+                                    let count = local.rescan(s.shared_folders, s.local_files).await;
+                                    let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: false });
                                     let _ = link_outgoing.send(LinkReply::State(link.state().await));
                                     let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
                                     Some(Reply::Toast(format!("Indexed {count} local tracks.")))
@@ -934,10 +1050,13 @@ impl Backend {
                                     Some(Reply::VideoStream { song_id, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
-                                Request::ModuleAdd(link) => match modules::fetch(&innertube.http, &link).await {
+                                Request::ModuleAdd(link) => match modules::fetch(&innertube.http, &library.data_dir(), &link).await {
                                     Ok(module) => {
                                         let mut list = mods.write().await;
                                         let name = module.name.clone();
+                                        for old in list.iter().filter(|m| m.id == module.id && m.dir != module.dir) {
+                                            modules::remove_files(old);
+                                        }
                                         list.retain(|m| m.id != module.id);
                                         list.push(module);
                                         let _ = modules::save(&library.data_dir(), &list);
@@ -946,6 +1065,32 @@ impl Backend {
                                     }
                                     Err(message) => Some(Reply::Toast(message)),
                                 },
+                                Request::ModulePickFile => {
+                                    let picked = crate::system::pick_file("Import a module", "Module archives", &["zip", "mochy", "json"]).await;
+                                    if let Some(path) = picked {
+                                        let data_dir = library.data_dir();
+                                        let res = tokio::task::spawn_blocking(move || modules::install_file(&data_dir, &path))
+                                            .await
+                                            .unwrap_or_else(|_| Err("Couldn't read that module.".into()));
+                                        match res {
+                                            Ok(module) => {
+                                                let mut list = mods.write().await;
+                                                let name = module.name.clone();
+                                                for old in list.iter().filter(|m| m.id == module.id && m.dir != module.dir) {
+                                                    modules::remove_files(old);
+                                                }
+                                                list.retain(|m| m.id != module.id);
+                                                list.push(module);
+                                                let _ = modules::save(&library.data_dir(), &list);
+                                                let _ = outgoing.send(Reply::Toast(format!("Added {name}.")));
+                                                Some(Reply::Modules(list.clone()))
+                                            }
+                                            Err(message) => Some(Reply::Toast(message)),
+                                        }
+                                    } else {
+                                        Some(Reply::Modules(mods.read().await.clone()))
+                                    }
+                                }
                                 Request::ModuleSave(module) => {
                                     let mut list = mods.write().await;
                                     if let Some(slot) = list.iter_mut().find(|m| m.id == module.id) {
@@ -956,6 +1101,9 @@ impl Backend {
                                 }
                                 Request::ModuleRemove(id) => {
                                     let mut list = mods.write().await;
+                                    for removed in list.iter().filter(|m| m.id == id) {
+                                        modules::remove_files(removed);
+                                    }
                                     list.retain(|m| m.id != id);
                                     let _ = modules::save(&library.data_dir(), &list);
                                     Some(Reply::Modules(list.clone()))
@@ -1036,6 +1184,10 @@ impl Backend {
         let _ = self.requests.send(Request::LyricsScan(song));
     }
 
+    pub fn set_lyrics_offset(&self, song_id: String, offset_ms: i32) {
+        let _ = self.requests.send(Request::SetLyricsOffset { song_id, offset_ms });
+    }
+
     pub fn canvas(&self, song: SongItem, high_quality: bool) {
         let _ = self.requests.send(Request::Canvas { song, high_quality });
     }
@@ -1059,6 +1211,10 @@ impl Backend {
 
     pub fn module_add(&self, link: String) {
         let _ = self.requests.send(Request::ModuleAdd(link));
+    }
+
+    pub fn module_pick_file(&self) {
+        let _ = self.requests.send(Request::ModulePickFile);
     }
 
     pub fn module_save(&self, module: Module) {
@@ -1146,6 +1302,26 @@ impl Backend {
 
     pub fn pick_music_folder(&self) {
         let _ = self.requests.send(Request::PickMusicFolder);
+    }
+
+    pub fn pick_local_files(&self) {
+        let _ = self.requests.send(Request::PickLocalFiles);
+    }
+
+    pub fn scan_os_local(&self) {
+        let _ = self.requests.send(Request::ScanOsLocal);
+    }
+
+    pub fn local_tracks(&self) {
+        let _ = self.requests.send(Request::LocalTracks);
+    }
+
+    pub fn remove_local_folder(&self, folder: String) {
+        let _ = self.requests.send(Request::RemoveLocalFolder(folder));
+    }
+
+    pub fn remove_local_file(&self, file: String) {
+        let _ = self.requests.send(Request::RemoveLocalFile(file));
     }
 
     pub fn rescan_local(&self) {
@@ -1363,7 +1539,7 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
                 return Ok(Collection { title: "Liked songs".into(), subtitle, cover, songs: snap.liked_songs });
             }
             if let Some((title, cover_choice, description, songs)) = library.playlist_songs(playlist_id).await {
-                let picked = cover_choice.filter(|c| local_image_path(c).is_some());
+                let picked = cover_choice.filter(|c| local_image_path(c).is_some() || c.starts_with("http://") || c.starts_with("https://") || c.starts_with("link-playlist-art:"));
                 let cover = picked.or_else(|| songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty()));
                 // what it's about leads, the way the phone puts the description under the title
                 let count = song_count_label(songs.len());
@@ -1577,9 +1753,9 @@ async fn linked_or_local(link: &Arc<LinkHub>, local: &LocalMusic, song: &SongIte
     let file_size = Some(buffer.len());
     let meta = StreamMeta {
         provider: "Local file".into(),
-        codec: if ext.is_empty() { "FILE".into() } else { ext },
-        mime: None,
-        sample_rate: None,
+        codec: if ext.is_empty() { "FILE".into() } else { track.quality() },
+        mime: Some(track.mime.clone()),
+        sample_rate: track.sample_rate.map(i64::from),
         bitrate: None,
         loudness_db: None,
         file_size,
@@ -1835,6 +2011,20 @@ async fn download_from_device(link: Arc<LinkHub>, device_id: String, path: Strin
 async fn own_art(link: &LinkHub, local: &LocalMusic, url: &str) -> Option<Option<Vec<u8>>> {
     if let Some(id) = url.strip_prefix("local-art:") {
         return Some(local.art(id).await.map(|(bytes, _)| bytes));
+    }
+    if let Some(rest) = url.strip_prefix("link-playlist-art:") {
+        let (device, pid) = rest.split_once(':')?;
+        for ep in [format!("/playlist-cover/{pid}"), format!("/cover/playlist/{pid}")] {
+            let Some(signed) = link.file_url(device, &ep).await else { return Some(None) };
+            if let Some(answer) = link.stream_client().get(signed).timeout(IMAGE_TIMEOUT).send().await.ok().and_then(|r| r.error_for_status().ok()) {
+                if let Ok(bytes) = answer.bytes().await {
+                    if !bytes.is_empty() {
+                        return Some(Some(bytes.to_vec()));
+                    }
+                }
+            }
+        }
+        return Some(None);
     }
     let (device, song) = url.strip_prefix("link-art:")?.split_once(':')?;
     let Some(signed) = link.file_url(device, &format!("/cover/{song}")).await else { return Some(None) };

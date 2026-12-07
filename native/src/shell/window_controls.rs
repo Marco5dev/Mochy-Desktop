@@ -37,7 +37,7 @@ pub enum WindowRequest {
 pub(crate) const BOTTOM: f32 = TOP + CAPSULE_H;
 
 fn shown(shell: &Shell) -> bool {
-    !shell.mac && !cfg!(target_os = "android")
+    !shell.mac && !crate::system::MOBILE
 }
 
 pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {

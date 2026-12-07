@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 const PIXEL_STEP: f32 = 32.0;
 
 // a cover nobody drew for this long goes back to the gpu, measured in real time so idle views still free textures
-const IDLE_AGE: Duration = Duration::from_secs(45);
+const IDLE_AGE: Duration = Duration::from_secs(30);
 const LOADING_TTL: Duration = Duration::from_secs(45);
 const FAILED_TTL: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(2);
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 2048;
 const MAX_META_ENTRIES: usize = 512;
 

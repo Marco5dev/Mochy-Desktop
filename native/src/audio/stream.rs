@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 // caps upfront vector reserve so huge lossless streams grow gradually instead of spiking ram at once
-const MAX_RESERVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESERVE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct Bytes {
@@ -82,6 +82,8 @@ impl StreamBuffer {
                 b.dropped = true;
                 b.done = true;
                 b.failed = true;
+                b.data.clear();
+                b.data.shrink_to_fit();
             }
             arrived.notify_all();
         }
@@ -265,6 +267,18 @@ mod tests {
         t.join().unwrap();
         buffer.finish(true);
         assert!(buffer.failed() && buffer.dropped());
+        assert_eq!(buffer.len(), 0);
+    }
+
+    #[test]
+    fn abandoning_releases_buffered_bytes() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(1024);
+        buffer.push(&vec![7u8; 1024]);
+        assert_eq!(buffer.len(), 1024);
+        buffer.abandon();
+        assert_eq!(buffer.len(), 0);
+        assert!(buffer.dropped() && buffer.failed());
     }
 
     #[test]

@@ -78,6 +78,13 @@ pub(crate) fn sung_line(state: &LyricsState, position: f64) -> Option<usize> {
     Some(visible(&found.lines).enumerate().take_while(|(_, l)| l.time <= position).map(|(i, _)| i).last().unwrap_or(0))
 }
 
+// the words of the line being sung, for a one line peek at the lyrics from outside them
+pub(crate) fn sung_text(state: &LyricsState, position: f64) -> Option<&str> {
+    let LyricsState::Found(found) = state else { return None };
+    let i = sung_line(state, position)?;
+    visible(&found.lines).nth(i).map(|l| l.text.as_str())
+}
+
 // checks if the user clicked any synced lyric line so playback can jump straight to that timestamp
 pub(crate) fn clicked_time(ui: &Ui, look: &LyricsLook, state: &LyricsState) -> Option<f64> {
     let LyricsState::Found(found) = state else { return None };

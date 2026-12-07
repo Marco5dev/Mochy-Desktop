@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 const SIZE_STEP: u32 = 64;
 
 // offscreen textures unused for this long are handed back to the gpu regardless of frame rate
-const IDLE_AGE: Duration = Duration::from_secs(4);
+const IDLE_AGE: Duration = Duration::from_secs(3);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
+// cap pooled offscreen layer/blur vram so retina spikes shrink right back down
+const MAX_POOL_BYTES: usize = 36 * 1024 * 1024;
 
 pub(crate) struct PoolTex {
     pub view: wgpu::TextureView,
@@ -102,6 +104,32 @@ impl Pool {
             t.busy = false;
         }
         let _ = self.sweep_idle();
+        let mut total: usize = self.items.iter().map(tex_bytes).sum();
+        if total > MAX_POOL_BYTES {
+            let mut order: Vec<usize> = (0..self.items.len()).collect();
+            order.sort_by_key(|&i| self.items[i].last_used);
+            let mut drop_flags = vec![false; self.items.len()];
+            for i in order {
+                if total <= MAX_POOL_BYTES {
+                    break;
+                }
+                drop_flags[i] = true;
+                total = total.saturating_sub(tex_bytes(&self.items[i]));
+            }
+            let mut idx = 0usize;
+            let before = self.items.len();
+            self.items.retain(|t| {
+                let drop_it = drop_flags[idx];
+                idx += 1;
+                if drop_it {
+                    t.texture.destroy();
+                }
+                !drop_it
+            });
+            if self.items.len() != before {
+                self.generation += 1;
+            }
+        }
     }
 
     // destroys every pooled offscreen texture right away when the window goes to the background
@@ -116,6 +144,10 @@ impl Pool {
         self.generation += 1;
         self.last_sweep = None;
     }
+}
+
+fn tex_bytes(t: &PoolTex) -> usize {
+    (t.width as usize).saturating_mul(t.height as usize).saturating_mul(4)
 }
 
 pub(crate) fn texture_bind(gpu: &Gpu, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {

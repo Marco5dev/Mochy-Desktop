@@ -25,15 +25,26 @@ pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         shell.backend.modules();
     }
     let add = id("mod-add");
-    let (field, _, submitted) = text_field(ui, id("mod-link"), &mut shell.modules.link, TextFieldOpts { placeholder: "Paste a module's link", max_len: 300, icon: Some("link"), ..TextFieldOpts::default() });
+    let zip_btn = id("mod-zip");
+    let (field, _, submitted) = text_field(ui, id("mod-link"), &mut shell.modules.link, TextFieldOpts { placeholder: "Paste a module URL or .zip link", max_len: 300, icon: Some("link"), ..TextFieldOpts::default() });
     let ready = !shell.modules.link.trim().is_empty() && !shell.modules.adding;
     if (ui.clicked(add) || submitted) && ready {
         shell.modules.adding = true;
         shell.backend.module_add(shell.modules.link.trim().to_string());
         shell.modules.link.clear();
     }
+    if ui.clicked(zip_btn) && !shell.modules.adding {
+        shell.modules.adding = true;
+        shell.backend.module_pick_file();
+    }
     let label = if shell.modules.adding { "Adding..." } else { "Add" };
-    let adder = card_group().pad(14.0, 14.0, 14.0, 14.0).child(row().gap(10.0).child(div().grow(1.0).min_w(0.0).child(field)).child(action_pill(ui, add, label, false, ready)));
+    let adder = card_group().pad(14.0, 14.0, 14.0, 14.0).gap(10.0).child(
+        row()
+            .gap(10.0)
+            .child(div().grow(1.0).min_w(0.0).child(field))
+            .child(action_pill(ui, add, label, false, ready))
+            .child(action_pill(ui, zip_btn, "Import .zip", false, false)),
+    );
 
     let mut page = col().w_full().child(page_title("Modules")).child(adder);
     let modules = shell.modules.list.clone();
@@ -65,7 +76,7 @@ fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a
     let letter: String = m.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
     let badge = row().size(40.0, 40.0).radius(12.0).center().no_shrink().bg(Color::WHITE).child(text(letter, bold(17.0, Color::BLACK)));
     let mut chips = row().gap(6.0);
-    for (on, label) in [(m.plays_songs(), "Songs"), (m.has_lyrics(), "Lyrics"), (m.resources.iter().any(|r| r == "metadata"), "Song info")] {
+    for (on, label) in [(m.plays_songs(), "Songs"), (m.has_lyrics(), "Lyrics"), (m.resources.iter().any(|r| r == "metadata"), "Song info"), (m.has_shader(), "Shader")] {
         if on {
             chips = chips.child(row().px(8.0).py(2.0).radius(999.0).bg(Color::WHITE.with_alpha(0.1)).child(text(label, bold(11.0, TEXT_SECONDARY))));
         }

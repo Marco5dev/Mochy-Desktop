@@ -14,6 +14,7 @@ const COLOR_ATLAS: u32 = 1024;
 // layouts unused for this long are dropped regardless of frame rate
 const LAYOUT_IDLE_AGE: Duration = Duration::from_secs(15);
 const LAYOUT_SWEEP_EVERY: Duration = Duration::from_secs(2);
+const FONT_RELEASE_EVERY: Duration = Duration::from_secs(12);
 const MAX_CACHED_LAYOUTS: usize = 1024;
 
 // every word is set at -0.04em, which is where inter gets its tight apple look
@@ -156,8 +157,12 @@ pub struct TextSystem {
     measures: HashMap<u64, CachedMeasure>,
     min_widths: HashMap<u64, CachedMinWidth>,
     pub(crate) uploads: Vec<Upload>,
+    // set when an atlas allocator resets so the renderer replaces the gpu texture with a clean zeroed one before uploading
+    pub(crate) clear_mask: bool,
+    pub(crate) clear_color: bool,
     now: Instant,
     last_sweep: Instant,
+    last_font_release: Instant,
     pub shape_misses: u64,
     pub layout_hits: u64,
 }
@@ -203,8 +208,11 @@ impl TextSystem {
             measures: HashMap::new(),
             min_widths: HashMap::new(),
             uploads: Vec::new(),
+            clear_mask: false,
+            clear_color: false,
             now,
             last_sweep: now,
+            last_font_release: now,
             shape_misses: 0,
             layout_hits: 0,
         }
@@ -225,6 +233,8 @@ impl TextSystem {
                 self.masks.clear();
                 self.mask_alloc.clear();
                 self.color_alloc.clear();
+                self.clear_mask = true;
+                self.clear_color = true;
                 self.uploads.clear();
                 self.swash = SwashCache::new();
                 true
@@ -312,7 +322,8 @@ impl TextSystem {
             None
         } else {
             self.allocate(false, w, h).map(|(x, y)| {
-                self.uploads.push(Upload { color: false, x, y, w, h, data: raster() });
+                let data = raster();
+                self.push_upload(false, x, y, w, h, &data);
                 GlyphSlot { color: false, x, y, w, h, left: 0, top: 0 }
             })
         };
@@ -328,11 +339,17 @@ impl TextSystem {
         !self.layouts.is_empty() || !self.measures.is_empty() || !self.min_widths.is_empty()
     }
 
-    // sweeps idle text caches on timers too so quiet windows let go of old shapes
+    // true when any system fallback font file (like apple color emoji, pingfang or noto cjk) is currently mmapped
+    pub fn has_loaded_fonts(&self) -> bool {
+        self.fonts.db().faces().any(|f| matches!(f.source, fontdb::Source::SharedFile(..)))
+    }
+
+    // sweeps idle text caches on timers too so quiet windows let go of old shapes and heavy mmapped fallback fonts
     pub fn sweep_idle(&mut self) -> bool {
         let now = Instant::now();
         self.now = now;
-        if now.saturating_duration_since(self.last_sweep) < LAYOUT_SWEEP_EVERY && self.layouts.len() <= MAX_CACHED_LAYOUTS {
+        let release_fonts = now.saturating_duration_since(self.last_font_release) >= FONT_RELEASE_EVERY;
+        if !release_fonts && now.saturating_duration_since(self.last_sweep) < LAYOUT_SWEEP_EVERY && self.layouts.len() <= MAX_CACHED_LAYOUTS {
             return false;
         }
         self.last_sweep = now;
@@ -358,7 +375,17 @@ impl TextSystem {
         if self.min_widths.is_empty() {
             self.min_widths.shrink_to_fit();
         }
-        self.layouts.len() + self.measures.len() + self.min_widths.len() != before
+        let mut freed = self.layouts.len() + self.measures.len() + self.min_widths.len() != before;
+        if release_fonts {
+            self.last_font_release = now;
+            if self.has_loaded_fonts() {
+                // drawn glyphs remain in the gpu atlas and fontdb ids stay stable, so unmapping 60-180mb system fallback fonts is safe while focused
+                self.swash = SwashCache::new();
+                self.release_loaded_fonts();
+                freed = true;
+            }
+        }
+        freed
     }
 
     // clears shaped caches while unfocused without dropping glyphs already in the atlas
@@ -394,6 +421,8 @@ impl TextSystem {
         self.masks.shrink_to_fit();
         self.mask_alloc.clear();
         self.color_alloc.clear();
+        self.clear_mask = true;
+        self.clear_color = true;
         self.uploads.clear();
         self.uploads.shrink_to_fit();
     }
@@ -484,8 +513,15 @@ impl TextSystem {
             SwashContent::SubpixelMask => image.data.chunks(4).map(|p| p[0]).collect(),
         };
         let (x, y) = self.allocate(color, w, h)?;
-        self.uploads.push(Upload { color, x, y, w, h, data });
+        self.push_upload(color, x, y, w, h, &data);
         Some(GlyphSlot { color, x, y, w, h, left: image.placement.left, top: image.placement.top })
+    }
+
+    // uploads each glyph with its 1px transparent border explicitly zeroed so bilinear filtering never pulls stale texels
+    fn push_upload(&mut self, color: bool, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        let bpp = if color { 4 } else { 1 };
+        let data = pad_border(src, w, h, bpp);
+        self.uploads.push(Upload { color, x: x - 1, y: y - 1, w: w + 2, h: h + 2, data });
     }
 
     // a pixel of gap around each glyph keeps bilinear reads from bleeding into its neighbour
@@ -497,6 +533,12 @@ impl TextSystem {
         }
         // the atlas is full so it starts over, and anything already placed this frame redraws right on the next one
         alloc.clear();
+        if color {
+            self.clear_color = true;
+        } else {
+            self.clear_mask = true;
+        }
+        self.uploads.retain(|u| u.color != color);
         self.glyphs.retain(|_, slot| slot.is_some_and(|s| s.color != color));
         if !color {
             self.masks.clear();
@@ -504,6 +546,21 @@ impl TextSystem {
         let a = alloc.allocate(size)?;
         Some((a.rectangle.min.x as u32 + 1, a.rectangle.min.y as u32 + 1))
     }
+}
+
+fn pad_border(src: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let (pw, ph) = (w + 2, h + 2);
+    let mut out = vec![0u8; pw * ph * bpp];
+    let row_bytes = w * bpp;
+    let dst_stride = pw * bpp;
+    for row in 0..h {
+        let src_start = row * row_bytes;
+        let Some(line) = src.get(src_start..src_start + row_bytes) else { break };
+        let dst_start = (row + 1) * dst_stride + bpp;
+        out[dst_start..dst_start + row_bytes].copy_from_slice(line);
+    }
+    out
 }
 
 // the pieces a word can break into, each cjk character alone and everything else kept together
@@ -566,6 +623,9 @@ fn load_full_fonts() -> FontSystem {
     ]);
     #[cfg(target_os = "android")]
     fonts.db_mut().load_fonts_dir("/system/fonts");
+    // the iphone keeps pingfang, hiragino and the emoji font here, and apps may read them
+    #[cfg(target_os = "ios")]
+    fonts.db_mut().load_fonts_dir("/System/Library/Fonts");
     fonts.db_mut().set_sans_serif_family(INTER_FAMILY);
     fonts
 }
@@ -602,5 +662,24 @@ mod tests {
         let face = ts.fonts.db().face(font_id).expect("shaped glyph should use a loaded face");
         assert!(face.families.iter().any(|(name, _)| name == INTER_FAMILY), "expected Inter 24pt, got {:?}", face.families);
         assert_eq!(face.weight, fontdb::Weight::BOLD);
+    }
+
+    #[test]
+    fn glyph_and_mask_uploads_zero_their_one_pixel_border() {
+        let mut ts = TextSystem::new();
+        let slot = ts.custom_mask(42, 4, 3, || vec![255u8; 12]).expect("custom mask should allocate");
+        let upload = ts.uploads.last().expect("upload should be queued");
+        assert_eq!((upload.x, upload.y, upload.w, upload.h), (slot.x - 1, slot.y - 1, slot.w + 2, slot.h + 2));
+        for py in 0..upload.h as usize {
+            for px in 0..upload.w as usize {
+                let v = upload.data[py * upload.w as usize + px];
+                let border = px == 0 || py == 0 || px + 1 == upload.w as usize || py + 1 == upload.h as usize;
+                assert_eq!(v, if border { 0 } else { 255 });
+            }
+        }
+        ts.trim_background();
+        assert!(ts.clear_mask);
+        assert!(ts.clear_color);
+        assert!(ts.uploads.is_empty());
     }
 }

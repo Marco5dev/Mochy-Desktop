@@ -7,15 +7,16 @@ use super::Covers;
 use crate::backend::SearchOutcome;
 use crate::gfx::{Color, Fill, Rect};
 use crate::theme::{bold, font, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
-use crate::ui::{col, div, icon, id, id_at, paint, row, sub, text, El, Painter, Ui};
+use crate::ui::{col, div, icon, id, id_at, paint, row, sub, text, Curve, El, Painter, Ui};
 use crate::widgets::{bounce, hover, text_field, TextFieldOpts};
 use mochy_core::library::{LibrarySnapshot, PlaylistSummary};
+use mochy_core::local::LocalTrack;
 use mochy_core::youtube::models::{MoodSection, PlaylistItem, SearchSuggestions, SongItem, YTItem};
 use mochy_core::youtube::search::{fold_phrase, parse_youtube_url, search_words};
 use std::collections::HashSet;
 
 pub const FIELD: &str = "search-field";
-const FIELD_W: f32 = 460.0;
+const FIELD_W: f32 = 540.0;
 const CARD_GREY: Color = Color::hex(0x333333);
 const CHIP_GREY: Color = Color::hex(0x2c2c2c);
 const BADGE_BG: Color = Color::rgba(1.0, 1.0, 1.0, 0.14);
@@ -47,7 +48,7 @@ struct LibraryCacheKey {
     query: String,
     filter: usize,
     hide_explicit: bool,
-    counts: (usize, usize, usize, usize),
+    counts: (usize, usize, usize, usize, usize),
 }
 
 #[derive(Default)]
@@ -68,6 +69,17 @@ pub struct SearchPage {
     suggest_asked: String,
     library_hits: Vec<YTItem>,
     library_key: Option<LibraryCacheKey>,
+    // timestamps driving soft fade-ins when switching between browse/search and when fresh content lands
+    was_searching: bool,
+    mode_at: f32,
+    results_at: f32,
+    results_fresh: bool,
+    suggestions_at: f32,
+    suggestions_fresh: bool,
+    moods_at: f32,
+    moods_fresh: bool,
+    category_at: f32,
+    category_fresh: bool,
 }
 
 pub enum SearchAction {
@@ -88,6 +100,7 @@ impl SearchPage {
             self.loading_more = false;
             self.shown = Some((query, index));
             self.results = Some(result);
+            self.results_fresh = true;
         }
     }
 
@@ -118,12 +131,14 @@ impl SearchPage {
             || query.to_lowercase().starts_with(&current.to_lowercase());
         if fresh {
             self.suggestions = Some((query, suggestions));
+            self.suggestions_fresh = true;
         }
     }
 
     pub fn accept_category(&mut self, browse_id: String, result: Result<Vec<YTItem>, String>) {
         if let Some(c) = self.category.as_mut().filter(|c| c.browse_id == browse_id) {
             c.items = Some(result);
+            self.category_fresh = true;
         }
     }
 
@@ -134,6 +149,7 @@ impl SearchPage {
         frame: &Frame,
         history: &'a [String],
         library: Option<&LibrarySnapshot>,
+        local_tracks: &[LocalTrack],
         hide_explicit: bool,
         top: f32,
     ) -> (El<'a>, Vec<SearchAction>) {
@@ -142,13 +158,24 @@ impl SearchPage {
             self.moods_asked = true;
             actions.push(SearchAction::Moods);
         }
+        let now = ui.time();
+        if self.moods.is_some() && !self.moods_fresh {
+            self.moods_fresh = true;
+            self.moods_at = now;
+        }
         if self.category.is_some() {
+            if self.category_fresh || self.category_at <= 0.0 {
+                self.category_fresh = false;
+                self.category_at = now;
+            }
             if ui.clicked(id("search-category-back")) {
+                self.category_at = 0.0;
                 actions.push(SearchAction::CloseCategory);
             }
             let this: &'a Self = self;
             return (this.category_view(ui, covers, frame, top), actions);
         }
+        self.category_at = 0.0;
 
         let (field, changed, submitted) = text_field(
             ui,
@@ -159,13 +186,16 @@ impl SearchPage {
                 max_len: 160,
                 icon: Some("search"),
                 clearable: true,
-                height: 46.0,
-                radius: 23.0,
+                height: 44.0,
+                radius: 22.0,
+                px: 16.0,
+                icon_size: 16.0,
+                border: false,
                 font_size: 15.0,
+                bg: Some(Color::WHITE.with_alpha(0.09)),
                 ..TextFieldOpts::default()
             },
         );
-        let now = ui.time();
         if changed {
             self.typed_at = now;
         }
@@ -174,6 +204,19 @@ impl SearchPage {
         self.handle_interactive_clicks(ui, history, now, &mut forced_submit, &mut actions);
 
         let query = self.query.trim().to_string();
+        let searching = !query.is_empty();
+        if searching != self.was_searching {
+            self.was_searching = searching;
+            self.mode_at = now;
+        }
+        if self.results_fresh {
+            self.results_fresh = false;
+            self.results_at = now;
+        }
+        if self.suggestions_fresh {
+            self.suggestions_fresh = false;
+            self.suggestions_at = now;
+        }
         if query.is_empty() {
             self.shown = None;
             self.results = None;
@@ -185,7 +228,7 @@ impl SearchPage {
             self.library_hits.clear();
             self.library_key = None;
         } else {
-            self.refresh_library_hits(&query, library, hide_explicit);
+            self.refresh_library_hits(&query, library, local_tracks, hide_explicit);
             let is_url = parse_youtube_url(&query).is_some();
             if !is_url && query.chars().count() >= 2 && self.suggest_asked != query {
                 if now - self.typed_at > SUGGEST_SETTLE {
@@ -218,15 +261,18 @@ impl SearchPage {
         let left_w = if wide { (usable * 0.56).min(660.0) } else { usable };
         let title = text("Search", bold(44.0, TEXT).tracking(-0.05)).margin(0.0, 0.0, 18.0, 0.0);
         let mut left = col().w(left_w).no_shrink().child(title).child(div().w(FIELD_W.min(left_w)).child(field));
+        let mode_fade = fade_progress(ui, this.mode_at, 0.22);
         let right;
         if query.is_empty() {
-            left = left.child(history_list(ui, history, false).margin(26.0, 0.0, 0.0, 0.0));
-            right = Some(this.categories(ui, &mut actions));
+            let cats_fade = fade_progress(ui, this.moods_at, 0.26) * mode_fade;
+            left = left.child(history_list(ui, history, false).opacity(mode_fade).offset(0.0, 6.0 * (1.0 - mode_fade)).margin(26.0, 0.0, 0.0, 0.0));
+            right = Some(this.categories(ui, &mut actions).opacity(cats_fade).offset(0.0, 8.0 * (1.0 - cats_fade)));
         } else {
+            let side_fade = fade_progress(ui, this.suggestions_at.max(this.mode_at), 0.22) * mode_fade;
             left = left
-                .child(this.chips(ui, left_w).margin(20.0, 0.0, 0.0, 0.0))
-                .child(this.results_view(ui, covers, left_w, &query).margin(18.0, 0.0, 0.0, 0.0));
-            right = Some(this.side_panel(ui, history).margin(if wide { 84.0 } else { 12.0 }, 0.0, 0.0, 0.0));
+                .child(this.chips(ui, left_w).opacity(mode_fade).offset(0.0, 4.0 * (1.0 - mode_fade)).margin(20.0, 0.0, 0.0, 0.0))
+                .child(this.results_view(ui, covers, left_w, &query, mode_fade).margin(18.0, 0.0, 0.0, 0.0));
+            right = Some(this.side_panel(ui, history).opacity(side_fade).offset(0.0, 6.0 * (1.0 - side_fade)).margin(if wide { 84.0 } else { 12.0 }, 0.0, 0.0, 0.0));
         }
         let body = if wide {
             row().w_full().gap(40.0).align_start().child(left).child_opt(right.map(|r| col().grow(1.0).min_w(0.0).child(r)))
@@ -299,22 +345,26 @@ impl SearchPage {
         }
     }
 
-    fn refresh_library_hits(&mut self, query: &str, library: Option<&LibrarySnapshot>, hide_explicit: bool) {
-        let Some(snap) = library else {
-            self.library_hits.clear();
-            self.library_key = None;
-            return;
+    fn refresh_library_hits(&mut self, query: &str, library: Option<&LibrarySnapshot>, local_tracks: &[LocalTrack], hide_explicit: bool) {
+        let counts = match library {
+            Some(snap) => (snap.liked_ids.len(), snap.recent_songs.len(), snap.playlists.len(), snap.device_playlists.len(), local_tracks.len()),
+            None if !local_tracks.is_empty() => (0, 0, 0, 0, local_tracks.len()),
+            None => {
+                self.library_hits.clear();
+                self.library_key = None;
+                return;
+            }
         };
         let key = LibraryCacheKey {
             query: query.to_string(),
             filter: self.filter,
             hide_explicit,
-            counts: (snap.liked_ids.len(), snap.recent_songs.len(), snap.playlists.len(), snap.device_playlists.len()),
+            counts,
         };
         if self.library_key.as_ref() == Some(&key) {
             return;
         }
-        self.library_hits = match_library(snap, query, self.filter, hide_explicit);
+        self.library_hits = match_library(library, local_tracks, query, self.filter, hide_explicit);
         self.library_key = Some(key);
     }
 
@@ -375,8 +425,10 @@ impl SearchPage {
         panel.child(history_list(ui, history, show_heading))
     }
 
-    fn results_view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, width: f32, query: &str) -> El<'a> {
+    fn results_view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, width: f32, query: &str, mode_fade: f32) -> El<'a> {
         let mut list = col().w(width).gap(6.0);
+        let loading_dim = ui.flag(id("search-loading-dim"), self.loading, 0.22);
+        let arrive = fade_progress(ui, self.results_at, 0.24);
         let top_id = self
             .results
             .as_ref()
@@ -397,13 +449,22 @@ impl SearchPage {
                         }
                     }
                 }
-                return list.child(text("Searching...", font(14.0, TEXT_SECONDARY)).margin(8.0, 0.0, 0.0, 4.0));
+                let pulse = 0.55 + 0.35 * (ui.time() * 3.2).sin().abs();
+                ui.keep_moving();
+                return list
+                    .child(text("Searching...", font(14.0, TEXT_SECONDARY)).opacity(pulse).margin(8.0, 0.0, 0.0, 4.0))
+                    .opacity(mode_fade)
+                    .offset(0.0, 6.0 * (1.0 - mode_fade));
             }
             Some(Err(message)) => {
                 if !self.library_hits.is_empty() {
                     list = list.child(self.library_block(ui, covers, None));
                 }
-                return list.child(text(message.clone(), font(14.0, TEXT_SECONDARY)).margin(8.0, 0.0, 0.0, 4.0));
+                let alpha = mode_fade * arrive;
+                return list
+                    .child(text(message.clone(), font(14.0, TEXT_SECONDARY)).margin(8.0, 0.0, 0.0, 4.0))
+                    .opacity(alpha)
+                    .offset(0.0, 6.0 * (1.0 - alpha));
             }
             Some(Ok(found)) => {
                 if let Some(banner) = correction_banner(ui, query, found) {
@@ -439,7 +500,8 @@ impl SearchPage {
                 }
             }
         }
-        list.opacity(if self.loading { 0.55 } else { 1.0 })
+        let appear = mode_fade * arrive;
+        list.opacity(appear * (1.0 - 0.42 * loading_dim)).offset(0.0, 6.0 * (1.0 - appear))
     }
 
     fn library_block<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, skip_id: Option<&str>) -> El<'a> {
@@ -566,13 +628,26 @@ impl SearchPage {
                 body = body.child(grid);
             }
         }
+        let cat_fade = fade_progress(ui, self.category_at, 0.24);
         col()
             .scroll_y(id("search-category"))
             .w_full()
             .h_full()
-            .child(wash)
-            .child(col().w_full().pad(top + 16.0, frame.gutter, 140.0, frame.content_x + 8.0).child(body))
+            .child(wash.opacity(cat_fade))
+            .child(col().w_full().pad(top + 16.0, frame.gutter, 140.0, frame.content_x + 8.0).child(body).opacity(cat_fade).offset(0.0, 8.0 * (1.0 - cat_fade)))
     }
+}
+
+// smooth 0..1 fade-in progress driven from a start timestamp, keeping frames ticking until settled
+fn fade_progress(ui: &mut Ui, since: f32, dur: f32) -> f32 {
+    if since <= 0.0 || dur <= 0.0 {
+        return 1.0;
+    }
+    let u = ((ui.time() - since) / dur).clamp(0.0, 1.0);
+    if u < 1.0 {
+        ui.keep_moving();
+    }
+    Curve::FastOutSlowIn.at(u)
 }
 
 fn section_filter_index(title: &str) -> Option<usize> {
@@ -935,8 +1010,8 @@ fn item_subtitle(item: &YTItem) -> String {
     }
 }
 
-// instant accent folded search across liked songs, listening history and playlists
-fn match_library(snap: &LibrarySnapshot, query: &str, filter: usize, hide_explicit: bool) -> Vec<YTItem> {
+// instant accent folded search across liked songs, listening history, playlists and local audio
+fn match_library(snap: Option<&LibrarySnapshot>, local_tracks: &[LocalTrack], query: &str, filter: usize, hide_explicit: bool) -> Vec<YTItem> {
     if parse_youtube_url(query).is_some() {
         return Vec::new();
     }
@@ -951,37 +1026,52 @@ fn match_library(snap: &LibrarySnapshot, query: &str, filter: usize, hide_explic
     let mut scored: Vec<(i32, YTItem)> = Vec::new();
 
     if want_songs {
-        let liked: HashSet<&str> = snap.liked_ids.iter().map(String::as_str).collect();
-        let mut seen: HashSet<&str> = HashSet::new();
-        let pool = snap
-            .liked_songs
-            .iter()
-            .chain(snap.recent_songs.iter())
-            .chain(snap.forgotten_favorites.iter())
-            .chain(snap.gacha_pool.iter());
-        for song in pool {
-            if !seen.insert(song.id.as_str()) {
-                continue;
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(snap) = snap {
+            let liked: HashSet<&str> = snap.liked_ids.iter().map(String::as_str).collect();
+            let pool = snap
+                .liked_songs
+                .iter()
+                .chain(snap.recent_songs.iter())
+                .chain(snap.forgotten_favorites.iter())
+                .chain(snap.gacha_pool.iter());
+            for song in pool {
+                if !seen.insert(song.id.clone()) {
+                    continue;
+                }
+                if hide_explicit && song.explicit {
+                    continue;
+                }
+                if filter == 1 && song.is_video() {
+                    continue;
+                }
+                if filter == 2 && !song.is_video() {
+                    continue;
+                }
+                if let Some(score) = score_library_song(song, &q_phrase, &q_words, liked.contains(song.id.as_str())) {
+                    scored.push((score, YTItem::Song(song.clone())));
+                }
             }
-            if hide_explicit && song.explicit {
-                continue;
-            }
-            if filter == 1 && song.is_video() {
-                continue;
-            }
-            if filter == 2 && !song.is_video() {
-                continue;
-            }
-            if let Some(score) = score_library_song(song, &q_phrase, &q_words, liked.contains(song.id.as_str())) {
-                scored.push((score, YTItem::Song(song.clone())));
+        }
+        if filter != 2 {
+            for track in local_tracks {
+                if !seen.insert(track.id.clone()) {
+                    continue;
+                }
+                let song = track.song();
+                if let Some(score) = score_library_song(&song, &q_phrase, &q_words, false) {
+                    scored.push((score + 10, YTItem::Song(song)));
+                }
             }
         }
     }
 
     if want_playlists {
-        for pl in snap.playlists.iter().chain(snap.device_playlists.iter()) {
-            if let Some(score) = score_library_playlist(pl, &q_phrase, &q_words) {
-                scored.push((score, playlist_summary_to_item(pl)));
+        if let Some(snap) = snap {
+            for pl in snap.playlists.iter().chain(snap.device_playlists.iter()) {
+                if let Some(score) = score_library_playlist(pl, &q_phrase, &q_words) {
+                    scored.push((score, playlist_summary_to_item(pl)));
+                }
             }
         }
     }
@@ -1106,25 +1196,46 @@ mod tests {
             gacha_pool: vec![],
             recap: MonthRecap { month_label: String::new(), plays: 0, minutes: 0, top_songs: vec![], top_artists: vec![] },
             device_playlists: vec![],
+            lyrics_offsets: std::collections::HashMap::new(),
         }
     }
 
     #[test]
     fn match_library_finds_accented_songs_playlists_and_hides_explicit() {
         let snap = sample_snapshot();
-        let hits = match_library(&snap, "beyonce", 0, false);
+        let hits = match_library(Some(&snap), &[], "beyonce", 0, false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title(), "Crazy In Love");
 
-        let explicit_hidden = match_library(&snap, "weeknd", 0, true);
+        let explicit_hidden = match_library(Some(&snap), &[], "weeknd", 0, true);
         assert_eq!(explicit_hidden.len(), 1);
         assert_eq!(explicit_hidden[0].title(), "Blinding Lights");
 
-        let pl_hits = match_library(&snap, "late night", 5, false);
+        let pl_hits = match_library(Some(&snap), &[], "late night", 5, false);
         assert_eq!(pl_hits.len(), 1);
         assert_eq!(pl_hits[0].title(), "Late Night Drive");
 
-        assert!(match_library(&snap, "beyonce", 4, false).is_empty());
+        assert!(match_library(Some(&snap), &[], "beyonce", 4, false).is_empty());
+
+        let local = vec![LocalTrack {
+            id: "pc01".into(),
+            path: "/music/nujabes.flac".into(),
+            title: "Aruarian Dance".into(),
+            artist: "Nujabes".into(),
+            album: "Samurai Champloo".into(),
+            duration: 250,
+            track: Some(1),
+            mime: "audio/flac".into(),
+            format: "FLAC".into(),
+            bytes: 20_000_000,
+            modified: 0,
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            has_art: false,
+        }];
+        let local_hits = match_library(Some(&snap), &local, "aruarian", 0, false);
+        assert_eq!(local_hits.len(), 1);
+        assert_eq!(local_hits[0].title(), "Aruarian Dance");
     }
 
     #[test]

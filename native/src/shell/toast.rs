@@ -15,7 +15,8 @@ impl Shell {
     }
 }
 
-pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, main: Rect, now: f32) {
+// foot is where whatever floats at the bottom of the page begins, and the toast sits just above it
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, main: Rect, foot: f32, now: f32) {
     if ui.clicked(id("toast-close")) {
         shell.toast = None;
     }
@@ -44,5 +45,5 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(text(message.clone(), font(13.0, TEXT).lines(2)).min_w(0.0))
         .child(icon_button(ui, id("toast-close"), "close", (12.0, 12.0), 24.0, 0.7));
     let bar = row().w_full().justify_center().px(24.0).child(pill);
-    ui.render(scene, text_system, bar, Rect::new(main.x, main.bottom() - 76.0, main.w, 52.0));
+    ui.render(scene, text_system, bar, Rect::new(main.x, foot - 76.0, main.w, 52.0));
 }

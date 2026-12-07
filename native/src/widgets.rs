@@ -113,6 +113,9 @@ pub struct TextFieldOpts<'a> {
     pub font_size: f32,
     pub height: f32,
     pub radius: f32,
+    pub px: f32,
+    pub icon_size: f32,
+    pub border: bool,
     pub tracking: f32,
     pub icon: Option<&'static str>,
     pub clearable: bool,
@@ -128,6 +131,9 @@ impl<'a> Default for TextFieldOpts<'a> {
             font_size: 13.5,
             height: 40.0,
             radius: 20.0,
+            px: 14.0,
+            icon_size: 14.0,
+            border: true,
             tracking: -0.02,
             icon: None,
             clearable: false,
@@ -147,20 +153,21 @@ pub fn text_field<'a>(ui: &mut Ui, me: Id, value: &mut String, opts: TextFieldOp
     }
     let (edited, submitted) = ui.edit_text(me, value, opts.max_len, opts.digits_only);
     let focused = ui.is_focused(me);
+    let focus_t = ui.flag(sub(me, 11), focused, 0.18);
     let h = hover(ui, me);
     let bg = match opts.bg {
         Some(c) => Color::rgba(
-            (c.r + if focused { 0.05 } else { 0.02 * h }).min(1.0),
-            (c.g + if focused { 0.05 } else { 0.02 * h }).min(1.0),
-            (c.b + if focused { 0.05 } else { 0.02 * h }).min(1.0),
-            c.a,
+            (c.r + 0.04 * focus_t + 0.02 * h * (1.0 - focus_t)).min(1.0),
+            (c.g + 0.04 * focus_t + 0.02 * h * (1.0 - focus_t)).min(1.0),
+            (c.b + 0.04 * focus_t + 0.02 * h * (1.0 - focus_t)).min(1.0),
+            (c.a + 0.05 * focus_t + 0.025 * h * (1.0 - focus_t)).min(1.0),
         ),
-        None if focused => Color::WHITE.with_alpha(0.16),
-        None => Color::WHITE.with_alpha(0.11 + 0.03 * h),
+        None => Color::WHITE.with_alpha(0.10 + 0.03 * h * (1.0 - focus_t) + 0.05 * focus_t),
     };
     let caret_on = focused && ((ui.time() * 2.0) as i32 % 2 == 0);
-    let content = if value.is_empty() && !focused {
-        text(opts.placeholder.to_string(), font(opts.font_size, Color::WHITE.with_alpha(0.45)).tracking(0.0).lines(1))
+    let content = if value.is_empty() {
+        let label = if caret_on { format!("|{}", opts.placeholder) } else { opts.placeholder.to_string() };
+        text(label, font(opts.font_size, Color::WHITE.with_alpha(0.42 + 0.08 * focus_t)).tracking(0.0).lines(1))
     } else {
         let shown = if caret_on { format!("{value}|") } else { value.clone() };
         text(shown, font(opts.font_size, TEXT).tracking(opts.tracking).lines(1))
@@ -170,13 +177,15 @@ pub fn text_field<'a>(ui: &mut Ui, me: Id, value: &mut String, opts: TextFieldOp
         .w_full()
         .h(opts.height)
         .radius(opts.radius)
-        .px(14.0)
-        .gap(9.0)
+        .px(opts.px)
+        .gap(10.0)
         .align_center()
-        .bg(bg)
-        .stroke(1.0, Color::WHITE.with_alpha(if focused { 0.22 } else { 0.0 }));
+        .bg(bg);
+    if opts.border {
+        field = field.stroke(1.0, Color::WHITE.with_alpha(0.22 * focus_t));
+    }
     if let Some(ic) = opts.icon {
-        field = field.child(icon(ic, 14.0, Color::WHITE.with_alpha(0.55)));
+        field = field.child(icon(ic, opts.icon_size, Color::WHITE.with_alpha(0.52 + 0.22 * focus_t)));
     }
     field = field.child(div().grow(1.0).min_w(0.0).child(content));
     if opts.clearable && !value.is_empty() {

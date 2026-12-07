@@ -1,4 +1,4 @@
-// the app's frame, the corner nav, sidebar rail, the page, the floating pill and the right pane
+// the app's frame, the corner nav, sidebar rail, the page, the floating pill and the right pane, or on an iphone the page under a mini player and tabs
 
 mod alert;
 mod devices;
@@ -11,6 +11,8 @@ mod mpris_bridge;
 mod onboarding;
 mod onboarding_girl;
 mod pane;
+mod phone;
+mod phone_player;
 mod pill;
 mod play_on;
 mod playback;
@@ -36,6 +38,7 @@ mod tray_bridge;
 mod update;
 mod volume;
 mod window_controls;
+pub use phone::Insets;
 pub use window_controls::WindowRequest;
 
 use crate::audio::Player;
@@ -50,6 +53,7 @@ use crate::pages::collection::{Action, CollectionPage};
 use crate::pages::hero::HeroAction;
 use crate::pages::home::{Feed, Home};
 use crate::pages::library::{LibraryAction, LibraryPage};
+use crate::pages::local::{LocalAction, LocalPage};
 use crate::pages::shelves::Frame;
 use crate::pages::artist::{ArtistAction, ArtistView};
 use crate::pages::search::{SearchAction, SearchPage};
@@ -60,7 +64,7 @@ use mochy_core::library::AppSettings;
 use mochy_core::link::LinkStateView;
 use mochy_core::lyrics::models::Lyrics;
 use mochy_core::youtube::models::SongItem;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -68,6 +72,7 @@ use std::time::Duration;
 pub enum Tab {
     Home,
     Library,
+    Local,
     Search,
 }
 
@@ -87,6 +92,9 @@ pub struct Shell {
     pub shuffle: bool,
     pub repeat: bool,
     pub mac: bool,
+    // the iphone layout, the page full screen with a mini player and tabs at its foot, and the screen edges the system keeps
+    pub phone: bool,
+    pub insets: Insets,
     // what the custom window buttons asked the window to do, and whether it's maximised or fullscreen
     pub window_request: Option<WindowRequest>,
     pub maximized: bool,
@@ -127,13 +135,16 @@ pub struct Shell {
     // the lyrics source picker, the button it opened from, and that button kept while the picker fades out
     lyrics_menu: Option<Id>,
     lyrics_menu_shown: Id,
+    // per-song lyrics timing offsets in milliseconds, mirrored from the library snapshot
+    pub(crate) lyrics_offsets: HashMap<String, i32>,
     // replies that need the gpu, kept until the window draws again
     deferred: Vec<Reply>,
     // a message for the toast, and when it first showed
     toast: Option<(String, Option<f32>)>,
-    // the full player and the queue over it
+    // the full player and the queue over it, and on a phone the lyrics that take the cover's place
     pub full_open: bool,
     pub queue_open: bool,
+    pub lyrics_open: bool,
     // the sheet every menu opens in, what it's about and where it opened from
     pub sheet: sheet::SheetState,
     // cached song about data for the shared song details menu pages
@@ -198,6 +209,7 @@ pub struct Shell {
     mirror_sig: u64,
     home: Home,
     library: LibraryPage,
+    pub(crate) local: LocalPage,
     pub(crate) search: SearchPage,
     // the search field takes the keyboard the next time the search page draws
     focus_search: bool,
@@ -236,10 +248,30 @@ pub(crate) struct Metrics {
     pub corner_top: f32,
     // below 560 the rail stays away whatever the toggle says
     pub rail_allowed: bool,
+    // the iphone layout, and how much of the screen's top and foot the status bar and home bar keep
+    pub phone: bool,
+    pub safe_top: f32,
+    pub safe_bottom: f32,
 }
 
 impl Metrics {
-    fn new(width: f32, height: f32, mac: bool) -> Self {
+    fn new(width: f32, height: f32, mac: bool, phone: bool, insets: Insets) -> Self {
+        if phone {
+            return Self {
+                width,
+                height,
+                pane_w: width,
+                pane_beside: false,
+                gutter: phone::GUTTER,
+                np_text: 88.0,
+                compact: true,
+                corner_top: insets.top + 6.0,
+                rail_allowed: false,
+                phone: true,
+                safe_top: insets.top,
+                safe_bottom: insets.bottom,
+            };
+        }
         let pane_beside = width > 860.0;
         let pane_w = match width {
             w if w <= 860.0 => 336.0f32.min(w * 0.88),
@@ -261,6 +293,9 @@ impl Metrics {
             // on the mac the finder-style unified toolbar traffic lights sit in the corner, so nav starts cleanly under them
             corner_top: if mac { 52.0 } else { 12.0 },
             rail_allowed: width >= 560.0,
+            phone: false,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
         }
     }
 }
@@ -270,6 +305,7 @@ impl Shell {
         let backend = Backend::start(wake.clone())?;
         backend.home();
         backend.library();
+        backend.local_tracks();
         Ok(Self {
             tab: Tab::Home,
             sidebar_open: false,
@@ -277,6 +313,8 @@ impl Shell {
             shuffle: false,
             repeat: false,
             mac: cfg!(target_os = "macos"),
+            phone: cfg!(target_os = "ios"),
+            insets: Insets::default(),
             window_request: None,
             maximized: false,
             fullscreen: false,
@@ -308,10 +346,12 @@ impl Shell {
             lyrics_scanning: false,
             lyrics_menu: None,
             lyrics_menu_shown: id("fp-lyrics-src"),
+            lyrics_offsets: HashMap::new(),
             deferred: Vec::new(),
             toast: None,
             full_open: false,
             queue_open: false,
+            lyrics_open: false,
             sheet: sheet::SheetState::default(),
             song_about: song_details::SongAboutCache::default(),
             sleep_timer: sleep_timer::SleepTimer::default(),
@@ -356,6 +396,7 @@ impl Shell {
             mirror_sig: 0,
             home: Home::new(gpu, renderer)?,
             library: LibraryPage::new(),
+            local: LocalPage::new(),
             search: SearchPage::default(),
             focus_search: false,
             artist: None,
@@ -692,6 +733,7 @@ impl Shell {
                 self.maybe_check_update();
             }
             Reply::Storage(stats) => self.storage = stats,
+            Reply::LocalTracks { tracks, scanning } => self.local.accept(tracks, scanning),
             Reply::Outputs(list) => self.accept_outputs(list),
             Reply::PickedPicture(path) => self.playlist_form.picked(path),
             Reply::Toast(msg) => {
@@ -754,6 +796,7 @@ impl Shell {
             match reply {
                 LibraryReply::Snapshot(snapshot) => {
                     self.liked_ids = snapshot.liked_ids.iter().cloned().collect();
+                    self.lyrics_offsets = snapshot.lyrics_offsets.clone();
                     self.home.set_library(snapshot.clone());
                     self.library.accept(snapshot);
                 }
@@ -831,7 +874,7 @@ impl Shell {
         self.images.has_ready() || !self.retired_images.is_empty()
     }
 
-    // sweeps expired cover textures and retired video textures while idle
+    // sweeps expired cover textures, retired video textures and the idle japanese dictionary
     pub fn sweep_idle(&mut self, renderer: &mut Renderer) -> bool {
         let mut freed = false;
         for id in self.retired_images.drain(..) {
@@ -839,6 +882,7 @@ impl Shell {
             freed = true;
         }
         freed |= self.images.sweep(renderer);
+        freed |= romanize::sweep_idle();
         freed
     }
 
@@ -943,8 +987,10 @@ impl Shell {
             return Some(Duration::ZERO);
         }
         let synced_lyrics = matches!(&self.lyrics, LyricsState::Found(f) if f.is_synced);
+        // the phone's player only moves its lyrics while they're the view showing
+        let lyrics_shown = !self.queue_open && (!self.phone || self.lyrics_open);
         if self.full_open {
-            if (self.playing() && !self.queue_open && synced_lyrics) || self.yt_ambient.is_fading(time) {
+            if (self.playing() && lyrics_shown && synced_lyrics) || self.yt_ambient.is_fading(time) {
                 return Some(Duration::ZERO);
             }
         } else if self.playing() && self.pane == Some(PaneTab::Lyrics) && synced_lyrics {
@@ -980,6 +1026,9 @@ impl Shell {
             if let Some(secs) = self.home.hero.next_auto_turn(scroll_y, viewport_h, time) {
                 push(Duration::from_secs_f32(secs.max(0.05)));
             }
+        }
+        if !self.full_open && self.tab == Tab::Local && self.local.scanning {
+            push(Duration::from_millis(60));
         }
         if self.playing() {
             // a 2px progress line moves less than a pixel every 250ms, so 4hz looks identical and keeps idle gpu near zero
@@ -1169,7 +1218,7 @@ impl Shell {
     }
 
     pub fn frame(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, time: f32) {
-        let m = Metrics::new(scene.width(), scene.height(), self.mac);
+        let m = Metrics::new(scene.width(), scene.height(), self.mac, self.phone, self.insets);
         self.tick_playback(time);
         self.tick_clock(time);
         self.handle_clicks(ui);
@@ -1192,7 +1241,11 @@ impl Shell {
         scene.background = BG;
         if !self.onboarding.covers_app() {
             // once the player covers everything, nothing under it is drawn at all
-            if full < 0.999 {
+            if m.phone {
+                if full < 0.999 || phone_player::pulled(ui) > 0.0 {
+                    self.phone_page(ui, scene, text, main, &m, time);
+                }
+            } else if full < 0.999 {
                 scene.push_clip(main, 0.0);
                 self.page(ui, scene, text, main, content_x, &m, time);
                 scene.pop_clip();
@@ -1219,11 +1272,19 @@ impl Shell {
             playlist_form::draw(self, ui, scene, text, m.width, m.height, scene.scale());
             lyrics_menu::draw(self, ui, scene, text, m.width, m.height);
             remote::draw(self, ui, scene, text);
-            settings::draw(self, ui, scene, text, m.width, m.height);
+            if !m.phone {
+                settings::draw(self, ui, scene, text, m.width, m.height);
+            }
         }
         onboarding::draw(self, ui, scene, text, m.width, m.height, time);
         alert::draw(self, ui, scene, text, m.width, m.height);
-        toast::draw(self, ui, scene, text, main, time);
+        // on a phone the toast floats over the mini player, or under the status bar while the player covers everything
+        let toast_at = match (m.phone, self.full_open) {
+            (true, true) => m.safe_top + 120.0,
+            (true, false) => phone::foot_top(self, &m) + 12.0,
+            (false, _) => main.bottom(),
+        };
+        toast::draw(self, ui, scene, text, main, toast_at, time);
         profiles::draw_gate(self, ui, scene, text, m.width, m.height);
         window_controls::draw(self, ui, scene, text, m.width);
         self.push_player_mirror(false);
@@ -1231,6 +1292,19 @@ impl Shell {
         self.sync_mpris();
         #[cfg(target_os = "linux")]
         self.sync_tray();
+    }
+
+    // the iphone's page with settings over it when they're open, and the mini player and tabs floating over both
+    fn phone_page(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, main: Rect, m: &Metrics, time: f32) {
+        ui.set_floating_foot(Some(phone::foot_top(self, m)));
+        if !self.settings_ui.phone_covers {
+            scene.push_clip(main, 0.0);
+            self.page(ui, scene, text, main, phone::GUTTER, m, time);
+            scene.pop_clip();
+        }
+        settings::draw(self, ui, scene, text, m.width, m.height);
+        ui.set_floating_foot(None);
+        phone::draw(self, ui, scene, text, m);
     }
 
     // keyboard shortcuts, true when one was used
@@ -1248,6 +1322,7 @@ impl Shell {
                 }
             }
             ("1", true, false) => self.tab = Tab::Home,
+            ("2", true, false) => self.tab = Tab::Local,
             ("3", true, false) => self.tab = Tab::Library,
             ("f", true, false) => {
                 self.tab = Tab::Search;
@@ -1289,6 +1364,8 @@ impl Shell {
                     _ => self.onboarding.open = false,
                 }
             }
+        } else if self.settings_ui.open && self.phone && self.settings_ui.phone_page {
+            self.settings_ui.phone_page = false;
         } else if self.settings_ui.open {
             self.settings_ui.close(&self.backend);
         } else if self.playlist_form.is_open() {
@@ -1298,6 +1375,8 @@ impl Shell {
             self.lyrics_menu = None;
         } else if self.queue_open {
             self.queue_open = false;
+        } else if self.full_open && self.lyrics_open && self.phone {
+            self.lyrics_open = false;
         } else if self.fullscreen {
             self.window_request = Some(WindowRequest::ExitFullscreen);
         } else if self.full_open {
@@ -1308,6 +1387,7 @@ impl Shell {
             self.close_artist();
         } else if self.search.category.is_some() && self.tab == Tab::Search {
             self.search.category = None;
+        } else if self.tab == Tab::Local && self.local.step_back() {
         } else if self.library.picker_open() {
             self.library.close_picker();
         } else {
@@ -1329,6 +1409,12 @@ impl Shell {
             self.tab = Tab::Library;
             self.close_route();
             self.close_artist();
+        }
+        if ui.clicked(id("nav-local")) {
+            self.tab = Tab::Local;
+            self.close_route();
+            self.close_artist();
+            self.backend.local_tracks();
         }
         let library_shortcut = if ui.clicked(id("rail-liked")) {
             Some((2, false))
@@ -1397,6 +1483,10 @@ impl Shell {
         sheet::clicks(self, ui);
         lyrics_menu::clicks(self, ui);
         window_controls::clicks(self, ui);
+        if self.phone {
+            phone::clicks(self, ui);
+            phone_player::clicks(self, ui);
+        }
         if ui.clicked(id("fpq-shuffle")) {
             self.set_shuffle(!self.shuffle);
         }
@@ -1685,6 +1775,40 @@ impl Shell {
                 }
                 self.follow(picks, ui, clicked_rect);
             }
+            Tab::Local => {
+                let folders = self.settings.shared_folders.clone();
+                let files = self.settings.local_files.clone();
+                let playing_id = self.current.as_ref().map(|s| s.id.clone());
+                let (action, picks) = {
+                    let mut covers = Covers::new(&mut self.images, &self.backend, scale);
+                    let frame = Frame { content_x, gutter: m.gutter, width: main.w };
+                    let (view, action) = self.local.view(ui, &mut covers, &frame, &folders, &files, playing_id.as_deref());
+                    ui.render(scene, text, view, main);
+                    (action, covers.take())
+                };
+                match action {
+                    LocalAction::None => {}
+                    LocalAction::Play(songs, i) => self.play_list(songs, i),
+                    LocalAction::Shuffle(songs) => {
+                        self.play_list(songs, 0);
+                        self.set_shuffle(true);
+                    }
+                    LocalAction::Menu(item) => sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer),
+                    LocalAction::AddFolder => self.backend.pick_music_folder(),
+                    LocalAction::ImportFiles => self.backend.pick_local_files(),
+                    LocalAction::ScanOs => {
+                        self.local.scanning = true;
+                        self.backend.scan_os_local();
+                    }
+                    LocalAction::Rescan => {
+                        self.local.scanning = true;
+                        self.backend.rescan_local();
+                    }
+                    LocalAction::RemoveFolder(folder) => self.backend.remove_local_folder(folder),
+                    LocalAction::RemoveFile(file) => self.backend.remove_local_file(file),
+                }
+                self.follow(picks, ui, clicked_rect);
+            }
             Tab::Search => {
                 if std::mem::take(&mut self.focus_search) {
                     ui.focus(id(crate::pages::search::FIELD));
@@ -1694,7 +1818,7 @@ impl Shell {
                 let (actions, picks) = {
                     let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                     let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                    let (view, actions) = self.search.view(ui, &mut covers, &frame, &history, self.library.snapshot(), hide_explicit, m.corner_top + 40.0);
+                    let (view, actions) = self.search.view(ui, &mut covers, &frame, &history, self.library.snapshot(), &self.local.tracks, hide_explicit, m.corner_top + 40.0);
                     ui.render(scene, text, view, main);
                     (actions, covers.take())
                 };

@@ -46,11 +46,12 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         PaneTab::Lyrics => {
             let look = pane_lyrics(shell);
             if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
-                shell.seek(t);
+                shell.seek_to_lyric(t);
             }
-            let sung = lyrics::sung_line(&shell.lyrics, shell.clock);
+            let now = shell.lyrics_clock();
+            let sung = lyrics::sung_line(&shell.lyrics, now);
             lyrics::follow(ui, &look, &shell.lyrics, sung);
-            lyrics::view(ui, &shell.lyrics, sung, &look, shell.clock)
+            lyrics::view(ui, &shell.lyrics, sung, &look, now)
         }
     };
     let inner = col()
@@ -206,7 +207,7 @@ fn queue<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
 
 // windows and linux place their window controls in the top-right corner, so keep the pane header below them
 fn header_top(mac: bool) -> f32 {
-    if mac || cfg!(target_os = "android") { 16.0 } else { super::window_controls::BOTTOM + 8.0 }
+    if mac || crate::system::MOBILE { 16.0 } else { super::window_controls::BOTTOM + 8.0 }
 }
 
 #[cfg(test)]

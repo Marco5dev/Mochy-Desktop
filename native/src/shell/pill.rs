@@ -113,7 +113,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(progress);
 
     // narrow windows keep the pill clear of the traffic lights, corner nav and custom window buttons
-    let (left, right) = match (m.compact, shell.mac || cfg!(target_os = "android")) {
+    let (left, right) = match (m.compact, shell.mac || crate::system::MOBILE) {
         (true, true) => (96.0, 16.0),
         (true, false) => (58.0, 124.0),
         _ => (24.0, 24.0),

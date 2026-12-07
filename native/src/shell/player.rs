@@ -130,8 +130,8 @@ const COVER_FRAC: f32 = 0.475;
 const DISSOLVE: f32 = 280.0;
 
 // the phone's backdrop, the soft cover warped over the screen at 1.6x so its edges never show, under a 22% shade
-const WARP_ZOOM: f32 = 1.6;
-const WARP_SHADE: f32 = 0.22;
+pub(super) const WARP_ZOOM: f32 = 1.6;
+pub(super) const WARP_SHADE: f32 = 0.22;
 
 // an animated cover's blurred copy, flipped across the cover's right edge and gone by 85% of the way across (HorizontalCoverReflection)
 const MIRROR_STRENGTH: f32 = 0.9;
@@ -156,6 +156,7 @@ pub(super) fn controls_hide_in(shell: &Shell, time: f32) -> Option<f32> {
     if !shell.playing()
         || shell.queue_open
         || shell.sheet.is_open()
+        || shell.lyrics_menu.is_some()
         || shell.settings_ui.open
         || shell.full_progress.is_some()
         || shell.fp_controls_at <= 0.0
@@ -181,7 +182,11 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.push_transform(scale, (0.0, 0.0), offset);
         scene.push_opacity((open * 3.0).min(1.0));
     }
-    content(shell, ui, scene, text_system, w, h, time);
+    if shell.phone {
+        super::phone_player::content(shell, ui, scene, text_system, w, h, time);
+    } else {
+        content(shell, ui, scene, text_system, w, h, time);
+    }
     if moving {
         scene.pop_opacity();
         scene.pop_transform();
@@ -210,6 +215,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         || !shell.playing()
         || shell.queue_open
         || shell.sheet.is_open()
+        || shell.lyrics_menu.is_some()
         || shell.settings_ui.open
         || shell.full_progress.is_some();
     if keep_shown || shell.fp_controls_at <= 0.0 {
@@ -386,11 +392,12 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
             bloom_shader: shell.lyrics_bloom.clone(),
             };
         if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
-            shell.seek(t);
+            shell.seek_to_lyric(t);
         }
-        let sung = lyrics::sung_line(&shell.lyrics, shell.clock);
+        let now = shell.lyrics_clock();
+        let sung = lyrics::sung_line(&shell.lyrics, now);
         lyrics::follow(ui, &look, &shell.lyrics, sung);
-        let words = col().w_full().h_full().opacity(1.0 - swap).offset(0.0, -16.0 * swap).child(lyrics::view(ui, &shell.lyrics, sung, &look, shell.clock));
+        let words = col().w_full().h_full().opacity(1.0 - swap).offset(0.0, -16.0 * swap).child(lyrics::view(ui, &shell.lyrics, sung, &look, now));
         ui.render(scene, text_system, words, column);
     }
     if swap > 0.001 {
@@ -401,7 +408,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     // close and real os fullscreen buttons softly dim until hovered, sitting top-left over the cover on windows and linux so top-right stays clear for window controls
     let corner_alpha = 0.28 + 0.72 * corner_vis;
     let close = top_disc(ui, id("fp-close"), "close", false);
-    let can_fullscreen = !cfg!(target_os = "android");
+    let can_fullscreen = !crate::system::MOBILE;
     if shell.mac {
         let top_bar = row()
             .gap(10.0)
@@ -552,7 +559,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
 }
 
 // shuffle and repeat beside prev and next, no disc at rest, a soft disc on hover and a bright icon with a dot when on
-fn mode_pill_button<'a>(ui: &mut Ui, me: Id, name: &'static str, on: bool) -> El<'a> {
+pub(super) fn mode_pill_button<'a>(ui: &mut Ui, me: Id, name: &'static str, on: bool) -> El<'a> {
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.08, 0.88);
     let fg = Color::WHITE.with_alpha(if on { 1.0 } else { 0.56 + 0.42 * h });
@@ -569,7 +576,7 @@ fn mode_pill_button<'a>(ui: &mut Ui, me: Id, name: &'static str, on: bool) -> El
 }
 
 // a transport glyph on a disc that lights under the pointer and gives under a press
-fn round_button<'a>(ui: &mut Ui, me: Id, glyph: El<'a>, size: f32) -> El<'a> {
+pub(super) fn round_button<'a>(ui: &mut Ui, me: Id, glyph: El<'a>, size: f32) -> El<'a> {
     let lit = hover(ui, me);
     let press = bounce(ui, me, 1.05, 0.90);
     row().id(me).size(size, size).radius(size * 0.5).center().no_shrink().bg(Color::WHITE.with_alpha(0.13 * lit)).scale(press).child(glyph)
@@ -626,7 +633,7 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>) -> El
 }
 
 // seconds the way the player shows them, like 3 07
-fn clock(seconds: f64) -> String {
+pub(super) fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }

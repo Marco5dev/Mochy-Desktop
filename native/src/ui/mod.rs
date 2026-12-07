@@ -476,6 +476,11 @@ impl Ui {
         self.anim(id, if on { 1.0 } else { 0.0 }, duration, Curve::Ios)
     }
 
+    // scroll views drawn until this is cleared get room to scroll their end above whatever floats below y
+    pub fn set_floating_foot(&mut self, y: Option<f32>) {
+        self.engine.foot = y;
+    }
+
     pub fn render(&mut self, scene: &mut Scene, text: &mut TextSystem, root: El<'_>, rect: Rect) {
         let mut painter = Painter { scene, text, icons: &self.icons };
         self.engine.run(root, rect, &mut painter, &mut self.next_hits, &mut self.scrolls);

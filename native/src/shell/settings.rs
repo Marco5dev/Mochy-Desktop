@@ -1,4 +1,4 @@
-// the settings modal, a rounded card over a dim scrim with a category sidebar and live search on the left and card groups on the right
+// the settings modal, a rounded card over a dim scrim with a category sidebar and live search on the left and card groups on the right, and on a phone a full screen page under the tabs
 
 use super::devices;
 use super::settings_integrations::{self, IntegrationsUi};
@@ -36,6 +36,9 @@ pub(crate) struct SettingsUi {
     pub integrations: IntegrationsUi,
     // typing saves a moment after the last key, so each letter isn't a write to disk
     save_at: Option<f32>,
+    // on a phone the list of categories shows first and a tap opens one, and once settings cover the screen the page under them rests
+    pub phone_page: bool,
+    pub phone_covers: bool,
 }
 
 impl Default for SettingsUi {
@@ -48,6 +51,8 @@ impl Default for SettingsUi {
             devices: devices::DevicesUi::default(),
             integrations: IntegrationsUi::default(),
             save_at: None,
+            phone_page: false,
+            phone_covers: false,
         }
     }
 }
@@ -56,6 +61,7 @@ impl SettingsUi {
     pub(crate) fn open_at(&mut self, cat: Category, backend: &crate::backend::Backend) {
         self.open = true;
         self.category = cat;
+        self.phone_page = true;
         self.audio_lab_sub = None;
         self.devices.reset_sub();
         self.integrations.reset();
@@ -80,14 +86,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         ui.blur();
     }
 
-    // a change still waiting to be saved goes to disk once its moment has passed or the settings close, before anything can return early
-    let now = ui.time();
-    if shell.settings_ui.save_at.is_some_and(|at| now >= at || !shell.settings_ui.open) {
-        shell.settings_ui.save_at = None;
-        shell.backend.update_settings(shell.settings.clone());
-    } else if shell.settings_ui.save_at.is_some() {
-        ui.keep_moving();
+    if ui.clicked(id("sp-phone-back")) {
+        shell.settings_ui.phone_page = false;
     }
+    save_if_due(shell, ui);
 
     let anim = animations_enabled(&shell.settings);
     let dur = if !anim {
@@ -99,6 +101,12 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     };
     let open = ui.flag(id("settings-modal"), shell.settings_ui.open, dur);
     if open <= 0.001 {
+        shell.settings_ui.phone_covers = false;
+        return;
+    }
+    nav_clicks(shell, ui);
+    if shell.phone {
+        draw_phone(shell, ui, scene, text_system, w, h, open);
         return;
     }
 
@@ -113,60 +121,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let mut dirty_settings = false;
     let mut reset_defaults = false;
-
-    // sidebar interactions
-    if shell.settings_ui.open {
-        let prev_cat = shell.settings_ui.category;
-        for (idx, cat) in Category::ALL.iter().enumerate() {
-            if ui.clicked(id_at("sp-cat", idx)) {
-                if prev_cat == Category::Devices && *cat != Category::Devices && shell.settings_ui.devices.is_pairing() {
-                    shell.backend.link_close_pairing();
-                }
-                shell.settings_ui.category = *cat;
-                shell.settings_ui.audio_lab_sub = None;
-                shell.settings_ui.devices.reset_sub();
-                shell.settings_ui.integrations.reset();
-                if *cat == Category::Storage {
-                    shell.backend.storage_stats();
-                } else if *cat == Category::Devices {
-                    shell.backend.link_state();
-                }
-            }
-        }
-        // search result clicks jump straight into the matching category/subpage
-        let hits = search_matches(&shell.settings_ui.search);
-        for (idx, hit) in hits.iter().enumerate() {
-            if ui.clicked(id_at("sp-hit", idx)) {
-                shell.settings_ui.category = hit.cat;
-                shell.settings_ui.audio_lab_sub = hit.sub.filter(|_| hit.cat == Category::AudioLab);
-                shell.settings_ui.integrations.reset();
-                shell.settings_ui.integrations.sub = hit.sub.filter(|_| hit.cat == Category::Integrations);
-                shell.settings_ui.search.clear();
-                ui.blur();
-            }
-        }
-    }
-
     let sidebar_w = (card_w * 0.30).clamp(240.0, 306.0);
-    let sidebar = build_sidebar(shell, ui, sidebar_w);
-    let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults);
-
-    if reset_defaults {
-        #[cfg(target_os = "linux")]
-        let was_top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
-        shell.settings = AppSettings::default();
-        #[cfg(target_os = "linux")]
-        if was_top_bar {
-            shell.set_top_bar_controls(false);
-        }
-        dirty_settings = true;
-        shell.toast("All settings reset to default.".into());
-    }
-    // changes apply at once and reach the disk a moment after the last one
-    if dirty_settings {
-        shell.apply_settings();
-        shell.settings_ui.save_at = Some(ui.time() + 0.6);
-    }
+    let sidebar = build_sidebar(shell, ui, sidebar_w, (44.0, 16.0, 0.0, 22.0));
+    let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults, (64.0, 44.0, 48.0, 40.0), None);
+    apply_changes(shell, ui, dirty_settings, reset_defaults);
 
     let close_id = id("sp-close");
     let ch = hover(ui, close_id);
@@ -202,7 +160,91 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     ui.render(scene, text_system, card, card_rect);
 }
 
-fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32) -> El<'a> {
+// a change still waiting to be saved goes to disk once its moment has passed or the settings close, before anything can return early
+fn save_if_due(shell: &mut Shell, ui: &mut Ui) {
+    let now = ui.time();
+    if shell.settings_ui.save_at.is_some_and(|at| now >= at || !shell.settings_ui.open) {
+        shell.settings_ui.save_at = None;
+        shell.backend.update_settings(shell.settings.clone());
+    } else if shell.settings_ui.save_at.is_some() {
+        ui.keep_moving();
+    }
+}
+
+// a category or a search result picked in the sidebar, which on a phone also opens its page
+fn nav_clicks(shell: &mut Shell, ui: &mut Ui) {
+    if !shell.settings_ui.open {
+        return;
+    }
+    let prev_cat = shell.settings_ui.category;
+    for (idx, cat) in Category::ALL.iter().enumerate() {
+        if ui.clicked(id_at("sp-cat", idx)) {
+            if prev_cat == Category::Devices && *cat != Category::Devices && shell.settings_ui.devices.is_pairing() {
+                shell.backend.link_close_pairing();
+            }
+            shell.settings_ui.category = *cat;
+            shell.settings_ui.phone_page = true;
+            shell.settings_ui.audio_lab_sub = None;
+            shell.settings_ui.devices.reset_sub();
+            shell.settings_ui.integrations.reset();
+            if *cat == Category::Storage {
+                shell.backend.storage_stats();
+            } else if *cat == Category::Devices {
+                shell.backend.link_state();
+            }
+        }
+    }
+    // search result clicks jump straight into the matching category/subpage
+    let hits = search_matches(&shell.settings_ui.search);
+    for (idx, hit) in hits.iter().enumerate() {
+        if ui.clicked(id_at("sp-hit", idx)) {
+            shell.settings_ui.category = hit.cat;
+            shell.settings_ui.phone_page = true;
+            shell.settings_ui.audio_lab_sub = hit.sub.filter(|_| hit.cat == Category::AudioLab);
+            shell.settings_ui.integrations.reset();
+            shell.settings_ui.integrations.sub = hit.sub.filter(|_| hit.cat == Category::Integrations);
+            shell.settings_ui.search.clear();
+            ui.blur();
+        }
+    }
+}
+
+// changes apply at once and reach the disk a moment after the last one, and a reset puts every setting back first
+fn apply_changes(shell: &mut Shell, ui: &Ui, mut dirty: bool, reset: bool) {
+    if reset {
+        #[cfg(target_os = "linux")]
+        let was_top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
+        shell.settings = AppSettings::default();
+        #[cfg(target_os = "linux")]
+        if was_top_bar {
+            shell.set_top_bar_controls(false);
+        }
+        dirty = true;
+        shell.toast("All settings reset to default.".into());
+    }
+    if dirty {
+        shell.apply_settings();
+        shell.settings_ui.save_at = Some(ui.time() + 0.6);
+    }
+}
+
+// on a phone settings fill the screen under the tabs, the categories first and a category's page after a tap
+fn draw_phone(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32) {
+    let (mut dirty, mut reset) = (false, false);
+    let top = shell.insets.top + 10.0;
+    let body = if shell.settings_ui.phone_page {
+        let back = back_button(ui, id("sp-phone-back"), "Settings");
+        build_right_pane(shell, ui, &mut dirty, &mut reset, (top, 18.0, 40.0, 18.0), Some(back))
+    } else {
+        build_sidebar(shell, ui, w, (top + 6.0, 18.0, 0.0, 18.0))
+    };
+    apply_changes(shell, ui, dirty, reset);
+    let page = col().id(id("sp-card")).w_full().h_full().bg(Color::BLACK).opacity(open).offset(0.0, 24.0 * (1.0 - open)).child(body);
+    ui.render(scene, text_system, page, Rect::new(0.0, 0.0, w, h));
+    shell.settings_ui.phone_covers = open >= 0.999;
+}
+
+fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, pad: (f32, f32, f32, f32)) -> El<'a> {
     let (search_el, _, _) = text_field(
         ui,
         id("sp-search"),
@@ -245,7 +287,8 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32) -> El<'a> {
     } else {
         for (idx, cat) in Category::ALL.iter().enumerate() {
             let me = id_at("sp-cat", idx);
-            let active = shell.settings_ui.category == *cat;
+            // a phone's list only leads somewhere, so nothing in it stays lit
+            let active = !shell.phone && shell.settings_ui.category == *cat;
             let h = hover(ui, me);
             let bg = if active {
                 Color::WHITE.with_alpha(0.16)
@@ -269,7 +312,8 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32) -> El<'a> {
                 .radius(20.0)
                 .bg(bg)
                 .child(badge)
-                .child(text(cat.label(), bold(14.5, Color::WHITE.with_alpha(if active { 1.0 } else { 0.88 })).lines(1)).grow(1.0).min_w(0.0));
+                .child(text(cat.label(), bold(14.5, Color::WHITE.with_alpha(if active { 1.0 } else { 0.88 })).lines(1)).grow(1.0).min_w(0.0))
+                .child_if(shell.phone, || icon("chevron", 12.0, Color::WHITE.with_alpha(0.4)));
             // the gap before storage
             if *cat == Category::Storage {
                 item = item.margin(14.0, 0.0, 0.0, 0.0);
@@ -282,13 +326,13 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32) -> El<'a> {
         .w(width)
         .h_full()
         .no_shrink()
-        .pad(44.0, 16.0, 0.0, 22.0)
+        .pad(pad.0, pad.1, pad.2, pad.3)
         .child(text("Settings", bold(34.0, TEXT).tracking(-0.03)).margin(0.0, 0.0, 16.0, 6.0))
         .child(search_el)
         .child(list)
 }
 
-fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_defaults: &mut bool) -> El<'a> {
+fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_defaults: &mut bool, pad: (f32, f32, f32, f32), head: Option<El<'a>>) -> El<'a> {
     let scroll_id = id_at("sp-pane", shell.settings_ui.category as usize);
     let body = match shell.settings_ui.category {
         Category::AudioLab => render_audio_lab(shell, ui, dirty),
@@ -313,7 +357,7 @@ fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_
             .child(body),
         None => body,
     };
-    col().scroll_y(scroll_id).grow(1.0).min_w(0.0).h_full().pad(64.0, 44.0, 48.0, 40.0).child(body)
+    col().scroll_y(scroll_id).grow(1.0).min_w(0.0).h_full().pad(pad.0, pad.1, pad.2, pad.3).child_opt(head).child(body)
 }
 
 // shared helpers for section titles, card groups and rows
@@ -847,6 +891,13 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         1.35,
         0.05,
     );
+    let offset_s = (shell.settings.lyrics_offset_ms as f32 / 1000.0).clamp(-5.0, 5.0);
+    let offset_label = if shell.settings.lyrics_offset_ms == 0 {
+        "0.00s".to_string()
+    } else {
+        format!("{:+.2}s", offset_s)
+    };
+    let (r_offset, offset_changed) = slider_row(ui, id("np-ly-offset"), "Lyrics timing offset", offset_label, offset_s, -5.0, 5.0, 0.05);
     let (r_rom, f_rom) = toggle_row(ui, id("np-ly-rom"), Some("lyrics"), "Romanise lyrics", romanize);
     let (r_blur, f_blur) = toggle_row(ui, id("np-ly-blur"), Some("expand"), "Distance blur", shell.settings.lyrics_blur);
     let (r_bloom, f_bloom) = toggle_row(ui, id("np-ly-bloom"), Some("sparkles"), "High quality bloom", high_bloom);
@@ -863,6 +914,10 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
     }
     if let Some(v) = size_changed {
         shell.settings.lyrics_size = v as f64;
+        *dirty = true;
+    }
+    if let Some(v) = offset_changed {
+        shell.settings.lyrics_offset_ms = (v * 1000.0).round() as i32;
         *dirty = true;
     }
     if f_rom {
@@ -916,7 +971,18 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         .w_full()
         .child(page_title("Now playing"))
         .child(section_title("Lyrics"))
-        .child(card_group().child(r_size).child(row_divider()).child(r_rom).child(row_divider()).child(r_blur).child(row_divider()).child(r_bloom))
+        .child(
+            card_group()
+                .child(r_size)
+                .child(row_divider())
+                .child(r_offset)
+                .child(row_divider())
+                .child(r_rom)
+                .child(row_divider())
+                .child(r_blur)
+                .child(row_divider())
+                .child(r_bloom),
+        )
         .child(section_title("Artwork"))
         .child(
             card_group()
@@ -1117,27 +1183,41 @@ fn render_storage<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
 
 // local music
 
-fn render_local<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
+fn render_local<'a>(shell: &mut Shell, ui: &mut Ui, _dirty: &mut bool) -> El<'a> {
     if ui.clicked(id("loc-add")) {
         shell.backend.pick_music_folder();
+    }
+    if ui.clicked(id("loc-files")) {
+        shell.backend.pick_local_files();
+    }
+    if ui.clicked(id("loc-scan-os")) {
+        shell.backend.scan_os_local();
     }
     if ui.clicked(id("loc-rescan")) {
         shell.backend.rescan_local();
     }
-    let mut remove_idx = None;
-    for idx in 0..shell.settings.shared_folders.len() {
+    let mut remove_folder = None;
+    for (idx, folder) in shell.settings.shared_folders.iter().enumerate() {
         if ui.clicked(id_at("loc-rm", idx)) {
-            remove_idx = Some(idx);
+            remove_folder = Some(folder.clone());
         }
     }
-    if let Some(i) = remove_idx {
-        shell.settings.shared_folders.remove(i);
-        *dirty = true;
+    if let Some(folder) = remove_folder {
+        shell.backend.remove_local_folder(folder);
+    }
+    let mut remove_file = None;
+    for (idx, file) in shell.settings.local_files.iter().enumerate() {
+        if ui.clicked(id_at("loc-file-rm", idx)) {
+            remove_file = Some(file.clone());
+        }
+    }
+    if let Some(file) = remove_file {
+        shell.backend.remove_local_file(file);
     }
 
     let mut list = card_group();
     if shell.settings.shared_folders.is_empty() {
-        list = list.child(text("No folders added", font(13.0, TEXT_SECONDARY)).p(14.0));
+        list = list.child(text("No folders added — songs are played straight from disk without copying", font(13.0, TEXT_SECONDARY)).p(14.0));
     } else {
         for (idx, folder) in shell.settings.shared_folders.iter().enumerate() {
             if idx > 0 {
@@ -1149,18 +1229,62 @@ fn render_local<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
                     .px(14.0)
                     .py(10.0)
                     .gap(10.0)
-                    .child(light_badge("music"))
+                    .child(light_badge("folder"))
                     .child(text(folder.clone(), font(13.0, TEXT).lines(1)).grow(1.0).min_w(0.0))
                     .child(action_pill(ui, id_at("loc-rm", idx), "Remove", true, false)),
             );
         }
     }
 
-    col()
+    let mut out = col()
         .w_full()
         .child(page_title("Local music"))
-        .child(row().gap(10.0).margin(0.0, 0.0, 14.0, 0.0).child(action_pill(ui, id("loc-add"), "Add folder", false, true)).child(action_pill(ui, id("loc-rescan"), "Rescan now", false, false)))
-        .child(list)
+        .child(
+            row()
+                .w_full()
+                .wrap()
+                .gap(10.0)
+                .margin(0.0, 0.0, 14.0, 0.0)
+                .child(action_pill(ui, id("loc-add"), "Add folder", false, true))
+                .child(action_pill(ui, id("loc-files"), "Import songs", false, false))
+                .child(action_pill(ui, id("loc-scan-os"), "Scan whole OS", false, false))
+                .child(action_pill(ui, id("loc-rescan"), "Rescan now", false, false)),
+        )
+        .child(section_title("Watched folders"))
+        .child(list);
+
+    if !shell.settings.local_files.is_empty() {
+        let mut files = card_group();
+        for (idx, file) in shell.settings.local_files.iter().enumerate() {
+            if idx > 0 {
+                files = files.child(row_divider());
+            }
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file.as_str())
+                .to_string();
+            files = files.child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .child(light_badge("music"))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(name, font(13.0, TEXT).lines(1)))
+                            .child(text(file.clone(), font(11.0, TEXT_SECONDARY).lines(1))),
+                    )
+                    .child(action_pill(ui, id_at("loc-file-rm", idx), "Remove", true, false)),
+            );
+        }
+        out = out.child(section_title("Imported files")).child(files);
+    }
+    out
 }
 
 // advanced

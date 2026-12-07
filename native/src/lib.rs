@@ -1,4 +1,4 @@
-// mochy drawn natively: opens the window and feeds it input, or renders frames headless with --snapshot and --bench; main.rs on the desktop and android_main on a phone both start here
+// mochy drawn natively, it opens the window and feeds it input or renders frames headless with --snapshot and --bench, and main.rs on the desktop and the iphone and android_main on android all start here
 
 mod audio;
 mod backend;
@@ -62,6 +62,16 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 // how far a finger can wander and still count as a tap rather than a scroll, in scene units
 const TAP_SLOP: f32 = 10.0;
 
+// a finger held this long without moving is the phone's right click, opening the menu for what's under it
+const LONG_PRESS: Duration = Duration::from_millis(480);
+
+// a flicked list keeps gliding and slows like ios's normal scroll deceleration, stopping once it's barely moving
+const FLING_DECAY: f32 = 2.4;
+const FLING_STOP: f32 = 24.0;
+
+// a finger resting this long before it lifts means the list should stay put instead of gliding
+const FLING_HOLD: Duration = Duration::from_millis(70);
+
 // the strip along the top that drags the window anywhere no button sits, covering the full height of the floating pill
 const DRAG_STRIP: f32 = 76.0;
 
@@ -115,6 +125,8 @@ pub fn run() {
         }
         return;
     }
+    #[cfg(target_os = "ios")]
+    ios::prepare();
     diag::init();
     run_window(EventLoop::with_user_event().build(), gpu_prefs);
 }
@@ -195,8 +207,13 @@ struct Running {
     close_requested: bool,
     #[cfg(target_os = "linux")]
     tray: TrayWindow,
-    // the finger on the glass, on a touch screen
+    // the finger on the glass on a touch screen, how fast a flicked list is still gliding, and whether the pointer goes once the finger's gone
     finger: Option<Finger>,
+    fling: Option<(f32, f32)>,
+    lift_pointer: bool,
+    // whether a phone's on screen keyboard is up for a text field, and a press of its return key that should put it away after this frame
+    keyboard_up: bool,
+    blur_after_frame: bool,
     // tells macos the app is busy while music plays, so a hidden window isn't put to sleep
     #[cfg(target_os = "macos")]
     awake: mac_activity::Awake,
@@ -213,13 +230,17 @@ struct TrayWindow {
     maximized: bool,
 }
 
-// where a finger went down and was last seen, and whether it has turned into a scroll
+// where a finger went down and was last seen, how fast it was going, and whether it has turned into a scroll or a long press
 #[derive(Clone, Copy)]
 struct Finger {
     id: u64,
     from: (f32, f32),
     last: (f32, f32),
+    down_at: Instant,
+    moved_at: Instant,
+    velocity: (f32, f32),
     scrolling: bool,
+    held: bool,
 }
 
 impl ApplicationHandler for App {
@@ -276,7 +297,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                let size = window.inner_size();
+                let size = surface_size(&window);
                 if size.width == 0 || size.height == 0 {
                     r.minimized = true;
                     r.sync_background_state();
@@ -342,7 +363,7 @@ impl ApplicationHandler for App {
                 let fullscreen = window.fullscreen().is_some();
                 let pointer = r.ui.input.pointer;
                 let on_chrome = !fullscreen
-                    && !cfg!(target_os = "android")
+                    && !system::MOBILE
                     && pointer.is_some_and(|(x, y)| {
                         let top_chrome = [
                             ui::id("win-min"),
@@ -393,7 +414,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => r.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // f11 on desktop and ctrl+cmd+f on mac toggle real os fullscreen even while typing in a field
-                if !event.repeat && !cfg!(target_os = "android") {
+                if !event.repeat && !system::MOBILE {
                     let toggle_fs = match &event.logical_key {
                         Key::Named(NamedKey::F11) => true,
                         Key::Character(c) if cfg!(target_os = "macos") && r.modifiers.super_key() && r.modifiers.control_key() && c.eq_ignore_ascii_case("f") => true,
@@ -423,6 +444,13 @@ impl ApplicationHandler for App {
                         }
                         Key::Named(NamedKey::Enter) => {
                             r.ui.input.enter = true;
+                            r.dirty = true;
+                            return;
+                        }
+                        // the iphone's keyboard types its return key as a new line, and it puts the keyboard away once the field has it
+                        Key::Character(c) if c == "\n" || c == "\r" => {
+                            r.ui.input.enter = true;
+                            r.blur_after_frame = system::MOBILE;
                             r.dirty = true;
                             return;
                         }
@@ -508,6 +536,7 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "macos")]
         r.awake.set(r.shell.playing());
         let now = Instant::now();
+        r.check_long_press(now);
         if cfg!(target_os = "linux") && !r.frame_stalled && r.redraw_pending_since.is_some_and(|at| now.saturating_duration_since(at) >= FRAME_STALL) {
             r.frame_stalled = true;
         }
@@ -543,7 +572,7 @@ impl ApplicationHandler for App {
         }
         if r.post_frame_poll.is_some_and(|at| now >= at) {
             r.post_frame_poll = None;
-            r.poll_gpu_nonblocking();
+            r.renderer.retire_metal_idle(&r.gpu);
         }
         if r.next_idle_sweep.is_some_and(|at| now >= at) {
             r.next_idle_sweep = None;
@@ -551,11 +580,22 @@ impl ApplicationHandler for App {
             let freed_text = r.text.sweep_idle();
             let freed_img = r.shell.sweep_idle(&mut r.renderer);
             if freed_pool || freed_img {
-                r.poll_gpu_nonblocking();
+                r.renderer.retire_metal_idle(&r.gpu);
             }
             if freed_pool || freed_text || freed_img {
                 os_trim_memory();
             }
+        }
+        // schedule the periodic idle sweep before the redraw early-return so continuous animations never starve memory cleanup
+        let needs_sweep = r.renderer.has_idle_pool()
+            || r.text.has_cached_layouts()
+            || r.text.has_loaded_fonts()
+            || r.shell.has_cached_images()
+            || shell::romanize::is_loaded();
+        if needs_sweep {
+            r.next_idle_sweep.get_or_insert(now + IDLE_SWEEP_INTERVAL);
+        } else {
+            r.next_idle_sweep = None;
         }
         let due = r.next_wake.is_some_and(|at| now >= at);
         if r.dirty || due {
@@ -579,6 +619,9 @@ impl ApplicationHandler for App {
         if let Some(at) = r.post_frame_poll {
             push(at);
         }
+        if let Some(f) = r.finger.filter(|f| !f.scrolling && !f.held) {
+            push(f.down_at + LONG_PRESS);
+        }
         if let Some(at) = r.redraw_pending_since.filter(|_| cfg!(target_os = "linux")) {
             push(at + FRAME_STALL);
         }
@@ -587,11 +630,8 @@ impl ApplicationHandler for App {
                 push(since + UNFOCUSED_RESTRICT_AFTER);
             }
         }
-        if r.renderer.has_idle_pool() || r.text.has_cached_layouts() || r.shell.has_cached_images() {
-            let at = *r.next_idle_sweep.get_or_insert(now + IDLE_SWEEP_INTERVAL);
+        if let Some(at) = r.next_idle_sweep {
             push(at);
-        } else {
-            r.next_idle_sweep = None;
         }
         match soonest {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
@@ -612,7 +652,7 @@ impl Running {
         let format = pick_surface_format(&caps).ok_or("This window can't be drawn into.")?;
         let color_space = pick_color_space(&caps, format);
         let alpha_mode = pick_alpha_mode(&caps);
-        let size = window.inner_size();
+        let size = surface_size(&window);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -620,11 +660,12 @@ impl Running {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            // double-buffered swapchain on macos/linux avoids holding a third full-resolution retina/vulkan drawable in ram
+            desired_maximum_frame_latency: if cfg!(any(target_os = "macos", target_os = "linux")) { 1 } else { 2 },
             alpha_mode,
             view_formats: vec![],
         };
-        surface.configure(&gpu.device, &config);
+        configure_surface(&surface, &gpu.device, &config);
         diag::log(&format!("surface ready: {:?} {:?} {:?}", format, color_space, alpha_mode));
 
         let text = gfx::TextSystem::new_fast(wake.clone());
@@ -671,6 +712,10 @@ impl Running {
             #[cfg(target_os = "linux")]
             tray: TrayWindow::default(),
             finger: None,
+            fling: None,
+            lift_pointer: false,
+            keyboard_up: false,
+            blur_after_frame: false,
             #[cfg(target_os = "macos")]
             awake: mac_activity::Awake::default(),
         })
@@ -691,17 +736,6 @@ impl Running {
         #[cfg(not(target_os = "linux"))]
         let pending = false;
         pending
-    }
-
-    fn poll_gpu_nonblocking(&self) {
-        #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| {
-            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
-        });
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
-        }
     }
 
     // keeps background restriction in step with visibility and focus across windows, linux and macos
@@ -735,7 +769,6 @@ impl Running {
                 self.renderer.clear_pool(&self.gpu);
                 self.text.trim_soft();
                 os_trim_memory();
-                self.dirty = true;
             }
         } else if self.unfocused_trimmed || self.shell.is_restricted() {
             self.unfocused_trimmed = false;
@@ -756,10 +789,10 @@ impl Running {
             return Ok(());
         }
         let surface = self.gpu.instance.create_surface(window.clone()).map_err(|e| format!("Couldn't draw into the window ({e})."))?;
-        let size = window.inner_size();
+        let size = surface_size(&window);
         self.config.width = size.width.max(1);
         self.config.height = size.height.max(1);
-        surface.configure(&self.gpu.device, &self.config);
+        configure_surface(&surface, &self.gpu.device, &self.config);
         self.surface = Some(surface);
         self.os_occluded = false;
         self.surface_occluded = false;
@@ -770,46 +803,102 @@ impl Running {
         Ok(())
     }
 
-    // a phone has fingers instead of a mouse: a tap clicks where it lands, and a finger that travels scrolls what's under it
+    // a phone has fingers instead of a mouse, a tap clicks where it lands, a finger that travels scrolls what's under it and a flick keeps it gliding
     fn touch(&mut self, touch: winit::event::Touch, scale: f64) {
         use winit::event::TouchPhase;
         let at = ((touch.location.x / scale) as f32, (touch.location.y / scale) as f32);
+        let now = Instant::now();
         match touch.phase {
             TouchPhase::Started if self.finger.is_none() => {
-                self.finger = Some(Finger { id: touch.id, from: at, last: at, scrolling: false });
+                // a finger landing on a gliding list just stops it, the way ios does, instead of tapping what's under it
+                let caught = self.fling.take().is_some();
+                self.finger = Some(Finger { id: touch.id, from: at, last: at, down_at: now, moved_at: now, velocity: (0.0, 0.0), scrolling: caught, held: false });
                 self.ui.input.moved(at.0, at.1);
+                self.ui.input.touching = true;
             }
             TouchPhase::Moved => {
                 let Some(finger) = self.finger.as_mut().filter(|f| f.id == touch.id) else { return };
-                if !finger.scrolling && (at.0 - finger.from.0).hypot(at.1 - finger.from.1) > TAP_SLOP {
+                if !finger.scrolling && !finger.held && (at.0 - finger.from.0).hypot(at.1 - finger.from.1) > TAP_SLOP {
                     finger.scrolling = true;
                 }
                 if finger.scrolling {
-                    self.ui.input.scrolled(finger.last.0 - at.0, finger.last.1 - at.1, true);
+                    let (dx, dy) = (finger.last.0 - at.0, finger.last.1 - at.1);
+                    self.ui.input.scrolled(dx, dy, true);
+                    let dt = now.saturating_duration_since(finger.moved_at).as_secs_f32().max(1.0 / 240.0);
+                    let (vx, vy) = (dx / dt, dy / dt);
+                    finger.velocity = (finger.velocity.0 * 0.4 + vx * 0.6, finger.velocity.1 * 0.4 + vy * 0.6);
                 }
                 finger.last = at;
+                finger.moved_at = now;
             }
             TouchPhase::Ended if self.finger.is_some_and(|f| f.id == touch.id) => {
-                let tapped = self.finger.take().is_some_and(|f| !f.scrolling);
-                // down and up in the same frame is a click, the same as a quick mouse click
-                if tapped {
+                let Some(finger) = self.finger.take() else { return };
+                self.ui.input.touching = false;
+                self.lift_pointer = true;
+                if finger.scrolling {
+                    let (vx, vy) = finger.velocity;
+                    let resting = now.saturating_duration_since(finger.moved_at) > FLING_HOLD;
+                    self.fling = (!resting && vx.hypot(vy) > FLING_STOP * 4.0).then_some((vx, vy));
+                } else if !finger.held {
+                    // down and up in the same frame is a click, the same as a quick mouse click
                     self.ui.input.moved(at.0, at.1);
                     self.ui.input.button(true);
                     self.ui.input.button(false);
                 }
             }
-            TouchPhase::Cancelled => self.finger = None,
+            TouchPhase::Cancelled => {
+                self.finger = None;
+                self.ui.input.touching = false;
+                self.lift_pointer = true;
+            }
             _ => return,
         }
         self.dirty = true;
         self.queue_redraw();
     }
 
+    // a finger held still long enough opens the menu for what's under it, like a right click
+    fn check_long_press(&mut self, now: Instant) {
+        let Some(finger) = self.finger.as_mut().filter(|f| !f.scrolling && !f.held) else { return };
+        if now.saturating_duration_since(finger.down_at) < LONG_PRESS {
+            return;
+        }
+        finger.held = true;
+        self.ui.input.secondary = true;
+        self.dirty = true;
+    }
+
+    // moves a flicked list on by this frame's share of its speed and lets it slow down
+    fn glide(&mut self, dt: f32) {
+        let Some((vx, vy)) = self.fling else { return };
+        self.ui.input.scrolled(vx * dt, vy * dt, true);
+        let keep = (-FLING_DECAY * dt).exp();
+        let (vx, vy) = (vx * keep, vy * keep);
+        self.fling = (vx.hypot(vy) > FLING_STOP).then_some((vx, vy));
+    }
+
+    // after a tap or a scroll the finger is gone, so nothing should stay lit as if a mouse rested there, and the keyboard follows the text field
+    fn after_touch_frame(&mut self, window: &Window) {
+        if self.lift_pointer && self.finger.is_none() && self.fling.is_none() {
+            self.lift_pointer = false;
+            self.ui.input.left();
+            self.dirty = true;
+        }
+        if std::mem::take(&mut self.blur_after_frame) {
+            self.ui.blur();
+        }
+        let wanted = self.ui.has_focus();
+        if wanted != self.keyboard_up {
+            self.keyboard_up = wanted;
+            window.set_ime_allowed(wanted);
+        }
+    }
+
     // a frameless window resizes from its edges, the pointer changes over them and a press there starts the resize
     fn update_edge(&mut self, x: f32, y: f32) {
         let Some(window) = self.window.clone() else { return };
         // the maximised and fullscreen flags are read once a frame so mouse moves never query the display server
-        if cfg!(target_os = "macos") || cfg!(target_os = "android") || self.shell.maximized || self.shell.fullscreen {
+        if cfg!(target_os = "macos") || system::MOBILE || self.shell.maximized || self.shell.fullscreen {
             if self.edge.take().is_some() {
                 window.set_cursor(CursorIcon::Default);
             }
@@ -850,7 +939,7 @@ impl Running {
         self.config.width = width;
         self.config.height = height;
         if let Some(surface) = &self.surface {
-            surface.configure(&self.gpu.device, &self.config);
+            configure_surface(&surface, &self.gpu.device, &self.config);
         }
         self.dirty = true;
         self.queue_redraw();
@@ -864,15 +953,15 @@ impl Running {
     }
 
     fn frame(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         objc2::rc::autoreleasepool(|_| self.frame_inner());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         self.frame_inner();
     }
 
     fn frame_inner(&mut self) {
         let Some(window) = self.window.clone().filter(|_| !self.is_hidden()) else { return };
-        let size = window.inner_size();
+        let size = surface_size(&window);
         // skip drawing before any queue writes when minimised so staging buffers never pile up
         if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
             self.minimized = true;
@@ -885,7 +974,7 @@ impl Running {
             Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => (t, true),
             Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
                 if let Some(surface) = &self.surface {
-                    surface.configure(&self.gpu.device, &self.config);
+                    configure_surface(&surface, &self.gpu.device, &self.config);
                 }
                 self.dirty = true;
                 return;
@@ -916,10 +1005,15 @@ impl Running {
         self.shell.pump(&self.gpu, &mut self.renderer);
         let scale = window.scale_factor() as f32;
         let (lw, lh) = (size.width as f32 / scale, size.height as f32 / scale);
+        self.shell.insets = safe_insets(&window);
+        self.glide(dt);
         self.scene.begin(lw, lh, scale);
         self.ui.begin(time, dt);
         self.shell.frame(&mut self.ui, &mut self.scene, &mut self.text, time);
-        let ui_moving = self.ui.end();
+        let ui_moving = self.ui.end() || self.fling.is_some();
+        if system::MOBILE {
+            self.after_touch_frame(&window);
+        }
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let target = Some((&view, self.config.format, self.config.color_space));
@@ -931,7 +1025,7 @@ impl Running {
             self.config.width = size.width.max(1);
             self.config.height = size.height.max(1);
             if let Some(surface) = &self.surface {
-                surface.configure(&self.gpu.device, &self.config);
+                configure_surface(&surface, &self.gpu.device, &self.config);
             }
         }
         self.shell.end_frame(&mut self.renderer);
@@ -1125,7 +1219,26 @@ fn os_trim_memory() {
     }
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+// wraps surface reconfiguration in an autorelease pool on apple platforms so resize drawables release immediately
+fn configure_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    objc2::rc::autoreleasepool(|_| surface.configure(device, config));
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    surface.configure(device, config);
+}
+
+// asks darwin libmalloc to release freed magazine pages back to the vm when trimming caches or going idle
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn os_trim_memory() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize);
+    }
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", all(target_os = "linux", target_env = "gnu"))))]
 fn os_trim_memory() {}
 
 // glibc gives every busy thread its own heap and holds on to big freed buffers, so ram on linux climbed far past what the app was really using
@@ -1166,7 +1279,7 @@ fn window_attributes() -> WindowAttributes {
         attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
     };
     // windows and linux draw their own window buttons, so the system's title bar goes, and the taskbar gets the app's icon
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let attrs = attrs.with_decorations(false).with_window_icon(window_icon());
     // wayland's app id and x11's window class both say mochy, so the desktop matches the window to mochy.desktop
     #[cfg(target_os = "linux")]
@@ -1182,12 +1295,65 @@ fn window_attributes() -> WindowAttributes {
     attrs
 }
 
+// the size to draw at, which on an iphone is the whole screen even though winit's inner size leaves out the notch and home bar
+fn surface_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        window.outer_size()
+    } else {
+        window.inner_size()
+    }
+}
+
+// how much of each edge the notch, status bar and home bar keep, in points, which winit gives as the safe area inside the screen
+#[cfg(target_os = "ios")]
+fn safe_insets(window: &Window) -> shell::Insets {
+    let (Ok(safe), Ok(screen)) = (window.inner_position(), window.outer_position()) else { return shell::Insets::default() };
+    let (inner, outer, scale) = (window.inner_size(), window.outer_size(), window.scale_factor() as f32);
+    let left = (safe.x - screen.x) as f32 / scale;
+    let top = (safe.y - screen.y) as f32 / scale;
+    shell::Insets {
+        top,
+        left,
+        right: (outer.width as f32 - inner.width as f32) / scale - left,
+        bottom: (outer.height as f32 - inner.height as f32) / scale - top,
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn safe_insets(_window: &Window) -> shell::Insets {
+    shell::Insets::default()
+}
+
 // switches the window into real os fullscreen (native space on mac, borderless monitor fill on windows and linux)
 fn toggle_fullscreen(window: &Window) {
     if window.fullscreen().is_some() {
         window.set_fullscreen(None);
     } else {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    }
+}
+
+// the iphone keeps every app in its own folder, so the library goes in its application support, and songs need the playback audio session
+#[cfg(target_os = "ios")]
+mod ios {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
+
+    pub fn prepare() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let support = std::path::PathBuf::from(home).join("Library").join("Application Support");
+            let _ = std::fs::create_dir_all(&support);
+            std::env::set_var("MOCHY_DATA_DIR", support);
+        }
+        start_audio_session();
+    }
+
+    // playback keeps songs going with the screen locked and through the silent switch, like any music app
+    fn start_audio_session() {
+        let session = unsafe { AVAudioSession::sharedInstance() };
+        if let Some(category) = unsafe { AVAudioSessionCategoryPlayback } {
+            let _ = unsafe { session.setCategory_error(category) };
+        }
+        let _ = unsafe { session.setActive_error(true) };
     }
 }
 
@@ -1272,7 +1438,7 @@ unsafe fn on_fullscreen_change(ns_window: &objc2_app_kit::NSWindow, name: &objc2
 }
 
 // the app's icon for the taskbar and window switcher on windows and linux
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn window_icon() -> Option<winit::window::Icon> {
     let decoded = image::load_from_memory(include_bytes!("../assets/app-icons/128x128@2x.png")).ok()?.to_rgba8();
     let (w, h) = decoded.dimensions();
@@ -1340,7 +1506,7 @@ mod diag {
     }
 }
 
-// --snapshot out.png saves a frame, --bench n times n, and both take --scale --time --size --scroll --sidebar --pane --tab --pick --open --full --full-at --queue and --pointer x,y
+// --snapshot out.png saves a frame, --bench n times n, and both take --scale --time --size --scroll --sidebar --pane --tab --pick --open --full --full-at --queue --pointer x,y and --phone with --insets top,bottom and --lyrics for the iphone layout
 fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let number = |name: &str, default: f32| value(name).and_then(|v| v.parse().ok()).unwrap_or(default);
@@ -1373,6 +1539,10 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         );
     }
     shell.sidebar_open = args.iter().any(|a| a == "--sidebar");
+    shell.phone |= args.iter().any(|a| a == "--phone");
+    if let Some((top, bottom)) = pair("--insets") {
+        shell.insets = shell::Insets { top, bottom, ..Default::default() };
+    }
     shell.pane = match value("--pane").map(String::as_str) {
         Some("queue") => Some(shell::PaneTab::Queue),
         Some("lyrics") => Some(shell::PaneTab::Lyrics),
@@ -1380,6 +1550,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     };
     shell.tab = match value("--tab").map(String::as_str) {
         Some("library") => shell::Tab::Library,
+        Some("local") => shell::Tab::Local,
         Some("search") => shell::Tab::Search,
         _ => shell::Tab::Home,
     };
@@ -1489,6 +1660,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     if flag("--full") {
         shell.full_open = true;
         shell.queue_open = flag("--queue");
+        shell.lyrics_open = flag("--lyrics");
         if flag("--menu") {
             shell.open_menu_for_current();
         }

@@ -28,28 +28,32 @@ impl InnerTube {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .build()
             .expect("Failed to create HTTP client");
         let stream_http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
             .build()
             .expect("Failed to create stream HTTP client");
+        let playback = http.clone();
         Arc::new(Self {
             http,
             stream_http,
-            playback: std::sync::RwLock::new(Self::playback_client().expect("Failed to create playback HTTP client")),
+            playback: std::sync::RwLock::new(playback),
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
             proxy_port: RwLock::new(0),
         })
     }
 
-    // the same settings as http, kept apart so starting playback fresh never cuts off lyrics, covers or pages mid answer
+    // fresh client used only when playback recovery needs brand new sockets without interrupting lyrics, covers or browsing
     fn playback_client() -> reqwest::Result<Client> {
         Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
             .build()
     }
 

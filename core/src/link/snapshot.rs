@@ -1,7 +1,8 @@
 // reads a phone's library (its whole room database, gzipped) into this app's terms, and writes this app's changes back as rows that database takes
 
-use crate::library::{JournalEntry, LocalPlaylist, RemoteLibrary};
+use crate::library::{cover_as_data_uri, decode_data_uri, JournalEntry, LocalPlaylist, RemoteLibrary, RemotePlaylist};
 use crate::youtube::models::{AlbumRef, ArtistRef, SongItem};
+use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +17,32 @@ pub fn gunzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 
 fn web_url(url: Option<String>) -> String {
     url.filter(|u| u.starts_with("http://") || u.starts_with("https://")).unwrap_or_default()
+}
+
+// normalizes both short style keys (gt/gb/bl/bd) and Android PlaylistCoverStyle enum names
+pub fn normalize_cover_style(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gt" | "gradienttop" | "gradient_top" | "gradient-top" => Some("gt"),
+        "gb" | "gradientbottom" | "gradient_bottom" | "gradient-bottom" => Some("gb"),
+        "bl" | "bloom" => Some("bl"),
+        "bd" | "backdrop" => Some("bd"),
+        _ => None,
+    }
+}
+
+fn playlist_cover_from_raw(raw: Option<String>, device_id: &str, pid: &str) -> Option<String> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(style) = normalize_cover_style(&s) {
+        return Some(style.to_string());
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return Some(s);
+    }
+    // phone-local custom playlist cover path/URI -> resolved over LAN or extracted from backup zip
+    Some(format!("link-playlist-art:{}:{}", device_id, pid))
 }
 
 // only youtube's own ids open a page here, a phone's made-up artist and album ids don't
@@ -85,10 +112,40 @@ pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result
     }
     drop(stmt);
 
-    let mut names: Vec<(String, String)> = Vec::new();
-    if let Ok(mut stmt) = db.prepare("SELECT id, name FROM playlist ORDER BY name") {
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        names.extend(rows.flatten());
+    // probe playlist table columns so older and newer phone Room schemas both read cover & description cleanly
+    let mut playlist_cols: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = db.prepare("PRAGMA table_info(playlist)") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            playlist_cols.extend(rows.flatten());
+        }
+    }
+    let pick_col = |candidates: &[&'static str]| -> Option<&'static str> {
+        candidates.iter().copied().find(|c| playlist_cols.contains(*c))
+    };
+    let cover_col = pick_col(&["cover", "customCover", "coverStyle", "thumbnailUrl", "backgroundImageUrl"]);
+    let style_col = pick_col(&["coverStyle", "cover_style"]);
+    let desc_col = pick_col(&["description", "about"]);
+    let cover_expr = cover_col.unwrap_or("NULL");
+    let style_expr = style_col.unwrap_or("NULL");
+    let desc_expr = desc_col.unwrap_or("NULL");
+    let sql = format!("SELECT id, name, {cover_expr}, {style_expr}, {desc_expr} FROM playlist ORDER BY name");
+
+    let mut names: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    if let Ok(mut stmt) = db.prepare(&sql) {
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for (pid, name, cov, style, desc) in rows.flatten() {
+            let cover = playlist_cover_from_raw(cov, device_id, &pid).or_else(|| playlist_cover_from_raw(style, device_id, &pid));
+            let description = desc.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+            names.push((pid, name, cover, description));
+        }
     }
     let mut members: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(mut stmt) = db.prepare("SELECT playlistId, songId FROM playlist_song_map ORDER BY playlistId, position") {
@@ -97,9 +154,9 @@ pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result
             members.entry(pid).or_default().push(sid);
         }
     }
-    for (pid, name) in names {
+    for (pid, name, cover, description) in names {
         if let Some(ids) = members.remove(&pid) {
-            remote.playlists.push((pid, name, ids));
+            remote.playlists.push(RemotePlaylist { id: pid, name, song_ids: ids, cover, description, cover_bytes: None });
         }
     }
 
@@ -136,7 +193,30 @@ pub fn read_json(value: &Value, device_id: &str) -> RemoteLibrary {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         if let (Some(id), Some(name)) = (p.get("id").and_then(|v| v.as_str()), p.get("name").and_then(|v| v.as_str())) {
-            remote.playlists.push((id.to_string(), name.to_string(), ids));
+            let raw_cover = p.get("cover").and_then(|v| v.as_str());
+            let mut cover_bytes = raw_cover.and_then(decode_data_uri).map(|(b, _)| b);
+            if cover_bytes.is_none() {
+                cover_bytes = p
+                    .get("coverData")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                    .filter(|b| !b.is_empty());
+            }
+            let cover = if cover_bytes.is_some() {
+                None
+            } else {
+                playlist_cover_from_raw(raw_cover.map(str::to_string), device_id, id)
+                    .or_else(|| playlist_cover_from_raw(p.get("coverStyle").and_then(|v| v.as_str()).map(str::to_string), device_id, id))
+            };
+            let description = p.get("description").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            remote.playlists.push(RemotePlaylist {
+                id: id.to_string(),
+                name: name.to_string(),
+                song_ids: ids,
+                cover,
+                description,
+                cover_bytes,
+            });
         }
     }
     for e in value.get("events").and_then(|v| v.as_array()).into_iter().flatten() {
@@ -160,7 +240,7 @@ fn artist_row_id(artist: &ArtistRef) -> String {
     format!("LA{:014x}", hash & 0x00ff_ffff_ffff_ffff)
 }
 
-// the journal as the phone's changes endpoint takes it, rows for unknown songs, then plays, likes, unlikes, and every playlist made here sent whole so deletions carry over
+// the journal as the phone's changes endpoint takes it, rows for unknown songs, then plays, likes, unlikes, and every playlist made here sent whole so deletions and covers carry over
 pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)], extra_likes: &[(SongItem, i64)], playlists: &[(LocalPlaylist, Vec<SongItem>)]) -> Value {
     let now = chrono::Utc::now().timestamp_millis();
     let mut song_rows = Vec::new();
@@ -208,7 +288,31 @@ pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)],
     }
     let lists: Vec<Value> = playlists
         .iter()
-        .map(|(p, list)| json!({ "id": p.id, "name": p.name, "createdAt": p.created_at, "songIds": list.iter().map(|s| s.id.clone()).collect::<Vec<_>>() }))
+        .map(|(p, list)| {
+            let mut obj = json!({
+                "id": p.id,
+                "name": p.name,
+                "createdAt": p.created_at,
+                "songIds": list.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            });
+            if let Some(desc) = &p.description {
+                obj["description"] = json!(desc);
+            }
+            if let Some(cover) = &p.cover {
+                if let Some(style) = normalize_cover_style(cover) {
+                    obj["cover"] = json!(style);
+                    obj["coverStyle"] = json!(style);
+                } else if let Some(uri) = cover_as_data_uri(cover) {
+                    obj["cover"] = json!(uri);
+                    if let Some((_, b64)) = uri.split_once(";base64,") {
+                        obj["coverData"] = json!(b64);
+                    }
+                } else if cover.starts_with("http://") || cover.starts_with("https://") {
+                    obj["cover"] = json!(cover);
+                }
+            }
+            obj
+        })
         .collect();
 
     // the last word on each song decides whether it's liked or not
@@ -292,14 +396,14 @@ mod tests {
                explicit INTEGER NOT NULL DEFAULT 0, liked INTEGER NOT NULL, likedDate INTEGER, totalPlayTime INTEGER NOT NULL, isLocal INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE artist (id TEXT PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE song_artist_map (songId TEXT, artistId TEXT, position INTEGER);
-             CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT NOT NULL, cover TEXT, description TEXT);
              CREATE TABLE playlist_song_map (id INTEGER PRIMARY KEY, playlistId TEXT, songId TEXT, position INTEGER);
              CREATE TABLE event (id INTEGER PRIMARY KEY, songId TEXT, timestamp INTEGER, playTime INTEGER);
              INSERT INTO song VALUES ('yt1','One',180,'https://i/1.jpg','MPREb1','Album',0,1,1000,0,0);
              INSERT INTO song VALUES ('LOCAL_9','Flac Song',240,'content://x',NULL,NULL,0,0,NULL,0,1);
              INSERT INTO artist VALUES ('UCa','Artist A');
              INSERT INTO song_artist_map VALUES ('yt1','UCa',0);
-             INSERT INTO playlist VALUES ('p1','Road');
+             INSERT INTO playlist VALUES ('p1','Road','Bloom','Night drive');
              INSERT INTO playlist_song_map VALUES (1,'p1','LOCAL_9',0);
              INSERT INTO event VALUES (1,'yt1',5000,1000);",
         )
@@ -310,7 +414,17 @@ mod tests {
         assert_eq!(remote.songs["yt1"].artists[0].id.as_deref(), Some("UCa"));
         assert_eq!(remote.songs["LOCAL_9"].source.as_deref(), Some("link:dev"));
         assert_eq!(remote.songs["LOCAL_9"].thumbnail, "link-art:dev:LOCAL_9");
-        assert_eq!(remote.playlists, vec![("p1".to_string(), "Road".to_string(), vec!["LOCAL_9".to_string()])]);
+        assert_eq!(
+            remote.playlists,
+            vec![RemotePlaylist {
+                id: "p1".to_string(),
+                name: "Road".to_string(),
+                song_ids: vec!["LOCAL_9".to_string()],
+                cover: Some("bl".to_string()),
+                description: Some("Night drive".to_string()),
+                cover_bytes: None,
+            }]
+        );
         assert_eq!(remote.events, vec![("yt1".to_string(), 5000)]);
         let _ = std::fs::remove_dir_all(&dir);
     }

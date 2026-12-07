@@ -1,4 +1,4 @@
-// the lyrics source picker in the song menu's style, automatic up top, then every source with how well its lyrics are timed for this song
+// the lyrics source picker in the song menu's style, with per-song timing offset, automatic up top, and every source's sync quality
 
 use super::sheet::{panel, place, scrim, TILE, TILE_LIT};
 use super::{LyricsState, Shell};
@@ -9,8 +9,9 @@ use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
 use crate::widgets::{bounce, hover};
 use mochy_core::lyrics::models::LyricsProvider;
 
-const WIDTH: f32 = 300.0;
+const WIDTH: f32 = 308.0;
 const ROW_H: f32 = 42.0;
+const OFFSET_H: f32 = 82.0;
 
 // opens beside the button it came from and asks every source what it has for this song, once per song
 pub(super) fn open(shell: &mut Shell, anchor: Id) {
@@ -44,6 +45,26 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         return;
     }
     let Some(song) = shell.current.clone() else { return };
+    if ui.clicked(id("lm-off-m500")) {
+        shell.adjust_lyrics_offset(Some(-500));
+        return;
+    }
+    if ui.clicked(id("lm-off-m100")) {
+        shell.adjust_lyrics_offset(Some(-100));
+        return;
+    }
+    if ui.clicked(id("lm-off-reset")) {
+        shell.adjust_lyrics_offset(None);
+        return;
+    }
+    if ui.clicked(id("lm-off-p100")) {
+        shell.adjust_lyrics_offset(Some(100));
+        return;
+    }
+    if ui.clicked(id("lm-off-p500")) {
+        shell.adjust_lyrics_offset(Some(500));
+        return;
+    }
     if ui.clicked(id("lm-auto")) {
         shell.lyrics_menu = None;
         shell.lyrics = LyricsState::Finding;
@@ -65,6 +86,14 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     }
 }
 
+fn format_offset(ms: i32) -> String {
+    if ms == 0 {
+        "0.0s".into()
+    } else {
+        format!("{:+.1}s", ms as f32 / 1000.0)
+    }
+}
+
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32) {
     let open = ui.flag(id("lyrics-menu"), shell.lyrics_menu.is_some(), if shell.lyrics_menu.is_some() { 0.32 } else { 0.22 });
     if open < 0.001 {
@@ -83,9 +112,11 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         LyricsState::Finding => "Looking...".into(),
         _ => "None found".into(),
     };
+    let song_offset = shell.song_lyrics_offset_ms();
+    let total_offset = shell.lyrics_offset_ms();
 
-    let list_h = (order.len() as f32 * ROW_H).min((h * 0.5).max(180.0));
-    let ph = 12.0 * 2.0 + 52.0 + 8.0 + 58.0 + 8.0 + list_h + 8.0 + ROW_H;
+    let list_h = (order.len() as f32 * ROW_H).min((h * 0.44).max(150.0));
+    let ph = 12.0 * 2.0 + 52.0 + 8.0 + OFFSET_H + 8.0 + 58.0 + 8.0 + list_h + 8.0 + ROW_H;
     let (rect, rise) = place(ui, shell.lyrics_menu_shown, None, w, h, WIDTH, ph);
 
     let header = row()
@@ -95,6 +126,66 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .align_center()
         .child(row().size(36.0, 36.0).radius(18.0).center().bg(Color::WHITE).child(icon("lyrics", 16.0, Color::BLACK)))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text("Lyrics", bold(15.0, TEXT))).child(text(current_name, font(12.5, TEXT_SECONDARY).lines(1))));
+
+    let step_btn = |ui: &mut Ui, btn_id: Id, label: &'static str, active: bool| -> El<'static> {
+        let lit = hover(ui, btn_id);
+        let press = bounce(ui, btn_id, 1.03, 0.94);
+        row()
+            .id(btn_id)
+            .grow(1.0)
+            .h(32.0)
+            .radius(999.0)
+            .center()
+            .bg(if active { Color::WHITE.with_alpha(0.92) } else { Color::WHITE.with_alpha(0.08 + 0.08 * lit) })
+            .scale(press)
+            .child(text(label, bold(11.5, if active { Color::BLACK } else { TEXT })))
+    };
+
+    let reset_id = id("lm-off-reset");
+    let reset_lit = hover(ui, reset_id);
+    let reset_press = bounce(ui, reset_id, 1.03, 0.94);
+    let value_label = if shell.settings.lyrics_offset_ms != 0 && song_offset != 0 {
+        format!("{} ({})", format_offset(song_offset), format_offset(total_offset))
+    } else {
+        format_offset(song_offset)
+    };
+    let offset_card = col()
+        .h(OFFSET_H)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(16.0)
+        .bg(TILE)
+        .child(
+            row()
+                .w_full()
+                .align_center()
+                .justify_between()
+                .child(text("Timing offset", bold(13.0, TEXT)))
+                .child(
+                    row()
+                        .id(reset_id)
+                        .px(9.0)
+                        .py(3.0)
+                        .radius(999.0)
+                        .bg(if song_offset != 0 {
+                            Color::WHITE.with_alpha(0.92)
+                        } else {
+                            Color::WHITE.with_alpha(0.08 + 0.06 * reset_lit)
+                        })
+                        .scale(reset_press)
+                        .child(text(value_label, bold(11.5, if song_offset != 0 { Color::BLACK } else { TEXT_SECONDARY }))),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(step_btn(ui, id("lm-off-m500"), "-0.5s", false))
+                .child(step_btn(ui, id("lm-off-m100"), "-0.1s", false))
+                .child(step_btn(ui, id("lm-off-p100"), "+0.1s", false))
+                .child(step_btn(ui, id("lm-off-p500"), "+0.5s", false)),
+        );
 
     let auto_me = id("lm-auto");
     let auto_lit = hover(ui, auto_me);
@@ -157,6 +248,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let panel = panel(id("lm-panel"), open, rise, WIDTH, ph, 12.0)
         .child(header)
+        .child(offset_card)
         .child(auto)
         .child(list)
         .child(footer);

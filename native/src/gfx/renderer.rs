@@ -207,7 +207,8 @@ impl Renderer {
     pub fn new(gpu: &Gpu, text: &TextSystem) -> Self {
         let pipes = Pipelines::new(gpu);
         let glyph_mask = owned_texture(gpu, &pipes, text.mask_size(), text.mask_size(), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
-        let glyph_color = owned_texture(gpu, &pipes, text.color_size(), text.color_size(), LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+        // color emoji atlas starts as a 1x1 placeholder and expands only if a color glyph is actually drawn
+        let glyph_color = owned_texture(gpu, &pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
         let blank = owned_texture(gpu, &pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
         let info = gpu.adapter.get_info();
         // only amd metal drivers leak uncommitted passes, apple silicon shares ram and bloats when every pass submits alone
@@ -283,15 +284,18 @@ impl Renderer {
         self.pool.has_items()
     }
 
+    // polls non-blocking and on metal submits an empty encoder so wgpu-hal's fence maintenance drops finished MTLCommandBuffers
+    pub fn retire_metal_idle(&self, gpu: &Gpu) {
+        retire_metal_work(gpu, false);
+    }
+
     // sweeps expired offscreen textures even while no frames are drawing so idle windows give back vram
     pub fn sweep_idle(&mut self, gpu: &Gpu) -> bool {
         let freed = self.pool.sweep_idle();
         if freed {
             self.input_binds.clear();
             self.input_binds_gen = self.pool.generation;
-            with_metal_pool(|| {
-                let _ = gpu.device.poll(wgpu::PollType::Poll);
-            });
+            retire_metal_work(gpu, false);
         }
         freed
     }
@@ -301,12 +305,11 @@ impl Renderer {
         self.pool.clear();
         self.input_binds.clear();
         self.input_binds_gen = self.pool.generation;
-        with_metal_pool(|| {
-            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        });
+        retire_metal_work(gpu, true);
     }
 
-    // frees offscreen targets and staging buffers while hidden so metal, dx12 and vulkan return ram right away
+    // frees offscreen targets, glyph atlases and staging buffers while hidden so metal, dx12 and vulkan return ram right away
+    // call alongside text.trim_background() so the glyph cache resets to match the shrunk placeholder atlases
     pub fn trim_background(&mut self, gpu: &Gpu) {
         self.pool.clear();
         if let Some(old) = self.root.take() {
@@ -314,6 +317,16 @@ impl Renderer {
         }
         if let Some(old) = self.quad_buffer.take() {
             old.destroy();
+        }
+        if self.glyph_mask.width > 1 {
+            let tiny = owned_texture(gpu, &self.pipes, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
+            let old = std::mem::replace(&mut self.glyph_mask, tiny);
+            old.texture.destroy();
+        }
+        if self.glyph_color.width > 1 {
+            let tiny = owned_texture(gpu, &self.pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+            let old = std::mem::replace(&mut self.glyph_color, tiny);
+            old.texture.destroy();
         }
         self.arena.trim_background();
         self.input_binds.clear();
@@ -329,9 +342,7 @@ impl Renderer {
             self.images.pop();
         }
         self.images.shrink_to_fit();
-        with_metal_pool(|| {
-            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        });
+        retire_metal_work(gpu, true);
     }
 
     // updates an existing premultiplied rgba image in place (used by animated cover frames so zero textures are reallocated)
@@ -433,6 +444,10 @@ impl Renderer {
             submit_us,
         };
         self.pool.end_frame();
+        if self.input_binds_gen != self.pool.generation {
+            self.input_binds.clear();
+            self.input_binds_gen = self.pool.generation;
+        }
         text.end_frame();
     }
 
@@ -488,6 +503,38 @@ impl Renderer {
     }
 
     fn flush_glyphs(&mut self, gpu: &Gpu, text: &mut TextSystem) {
+        let need_mask_upload = text.uploads.iter().any(|u| !u.color);
+        let need_color_upload = text.uploads.iter().any(|u| u.color);
+        if std::mem::take(&mut text.clear_mask) {
+            if need_mask_upload {
+                let fresh = owned_texture(gpu, &self.pipes, text.mask_size(), text.mask_size(), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
+                let old = std::mem::replace(&mut self.glyph_mask, fresh);
+                old.texture.destroy();
+            } else if self.glyph_mask.width > 1 {
+                let tiny = owned_texture(gpu, &self.pipes, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
+                let old = std::mem::replace(&mut self.glyph_mask, tiny);
+                old.texture.destroy();
+            }
+        } else if need_mask_upload && self.glyph_mask.width != text.mask_size() {
+            let fresh = owned_texture(gpu, &self.pipes, text.mask_size(), text.mask_size(), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
+            let old = std::mem::replace(&mut self.glyph_mask, fresh);
+            old.texture.destroy();
+        }
+        if std::mem::take(&mut text.clear_color) {
+            if need_color_upload {
+                let fresh = owned_texture(gpu, &self.pipes, text.color_size(), text.color_size(), LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+                let old = std::mem::replace(&mut self.glyph_color, fresh);
+                old.texture.destroy();
+            } else if self.glyph_color.width > 1 {
+                let tiny = owned_texture(gpu, &self.pipes, 1, 1, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+                let old = std::mem::replace(&mut self.glyph_color, tiny);
+                old.texture.destroy();
+            }
+        } else if need_color_upload && self.glyph_color.width != text.color_size() {
+            let fresh = owned_texture(gpu, &self.pipes, text.color_size(), text.color_size(), LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
+            let old = std::mem::replace(&mut self.glyph_color, fresh);
+            old.texture.destroy();
+        }
         for u in text.uploads.drain(..) {
             let (tex, bpp) = if u.color { (&self.glyph_color.texture, 4) } else { (&self.glyph_mask.texture, 1) };
             write_pixels(gpu, tex, u.x, u.y, u.w, u.h, bpp, &u.data);
@@ -1262,14 +1309,29 @@ fn owned_texture(gpu: &Gpu, pipes: &Pipelines, width: u32, height: u32, format: 
     OwnedTex { view, bind, width, height, texture }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn with_metal_pool<R>(f: impl FnOnce() -> R) -> R {
     objc2::rc::autoreleasepool(|_| f())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn with_metal_pool<R>(f: impl FnOnce() -> R) -> R {
     f()
+}
+
+// wgpu-hal's metal backend retains every submitted MTLCommandBuffer (and every texture it touched) until queue.submit()
+// runs signal_fence.maintain(); submitting an empty encoder after polling frees destroyed textures back to unified ram immediately
+fn retire_metal_work(gpu: &Gpu, wait: bool) {
+    with_metal_pool(|| {
+        let mode = if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
+        let _ = gpu.device.poll(mode.clone());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("retire") });
+            gpu.queue.submit([enc.finish()]);
+            let _ = gpu.device.poll(mode);
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,4 +1349,67 @@ pub(crate) fn present_needs_linear(format: wgpu::TextureFormat, color_space: wgp
     format.is_srgb()
         || color_space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear
         || (color_space == wgpu::SurfaceColorSpace::Auto && format == wgpu::TextureFormat::Rgba16Float)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::{Color, GlyphLook, GpuPrefs, TextStyle, Weight};
+
+    #[test]
+    fn atlas_reset_does_not_bleed_into_scaled_glyphs() {
+        let Ok(gpu) = Gpu::open_headless(&GpuPrefs::default()) else {
+            return;
+        };
+        let render_lyrics = |renderer: &mut Renderer, text: &mut TextSystem, scene: &mut Scene| -> Vec<u8> {
+            let shader = renderer.shader(&gpu, include_str!("../shaders/lyrics_bloom.agsl")).unwrap();
+            let (w, h, scale) = (640.0, 220.0, 2.0);
+            let style = TextStyle::new(48.0, Weight::Bold, Color::WHITE).line_height(1.24).wrap(540.0);
+            let rect = Rect::new(40.0, 30.0, 540.0, 140.0);
+            let row_scale = 1.06;
+            scene.begin(w, h, scale);
+            scene.background = Color::rgba(13.0 / 255.0, 13.0 / 255.0, 13.0 / 255.0, 1.0);
+            scene.push_transform(row_scale, (rect.x, rect.y + rect.h * 0.5), (0.0, 0.0));
+            let pad = (style.size * 0.28).ceil();
+            let bounds = rect.outset(pad);
+            let eff_scale = scale * row_scale;
+            let effect = shader
+                .effect()
+                .float2("layerSize", bounds.w * eff_scale, bounds.h * eff_scale)
+                .float("rest", 0.45)
+                .float("bloomR", 2.6 * (style.size / 32.0).clamp(0.85, 1.35))
+                .float("highQuality", 1.0)
+                .float("flowDir", 1.0)
+                .float("allLit", 1.0);
+            scene.push_layer(Layer::new(bounds).shader(effect));
+            scene.text_glyphs(text, "Maybe we're better off alone", rect.x, rect.y, &style, |_| GlyphLook::plain(Color::WHITE));
+            scene.pop_layer();
+            scene.pop_transform();
+            renderer.render(&gpu, scene, text, (w * scale) as u32, (h * scale) as u32, None);
+            renderer.read_pixels(&gpu).unwrap().2
+        };
+
+        let mut fresh_text = TextSystem::new();
+        let mut fresh_renderer = Renderer::new(&gpu, &fresh_text);
+        let mut fresh_scene = Scene::new();
+        let fresh_px = render_lyrics(&mut fresh_renderer, &mut fresh_text, &mut fresh_scene);
+
+        let mut reused_text = TextSystem::new();
+        let mut reused_renderer = Renderer::new(&gpu, &reused_text);
+        let mut reused_scene = Scene::new();
+        reused_scene.begin(640.0, 220.0, 2.0);
+        let st1 = TextStyle::new(48.0, Weight::Bold, Color::WHITE).wrap(540.0);
+        reused_scene.text(&mut reused_text, "MMMMMMMMMMMMM HHHHHHHHHHH BBBBBBBBBBB IIIIIIIIII WWWWWWWWW", 10.0, 10.0, &st1);
+        let st2 = TextStyle::new(24.0, Weight::Bold, Color::WHITE).wrap(540.0);
+        reused_scene.text(&mut reused_text, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz", 10.0, 80.0, &st2);
+        reused_renderer.render(&gpu, &mut reused_scene, &mut reused_text, 1280, 440, None);
+        reused_renderer.trim_background(&gpu);
+        reused_text.trim_background();
+        assert_eq!((reused_renderer.glyph_mask.width, reused_renderer.glyph_color.width), (1, 1));
+
+        let reused_px = render_lyrics(&mut reused_renderer, &mut reused_text, &mut reused_scene);
+        assert_eq!(reused_renderer.glyph_mask.width, reused_text.mask_size());
+        assert_eq!(reused_renderer.glyph_color.width, 1);
+        assert_eq!(fresh_px, reused_px, "stale glyph atlas pixels leaked after reset");
+    }
 }

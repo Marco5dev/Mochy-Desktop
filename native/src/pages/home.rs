@@ -320,6 +320,7 @@ mod tests {
             gacha_pool: vec![],
             recap: MonthRecap { month_label: "NOVEMBER".into(), plays: 5, minutes: 15, top_songs: vec![TopSongEntry { song: song("m1"), plays: 5 }], top_artists: vec![] },
             device_playlists: vec![],
+            lyrics_offsets: std::collections::HashMap::new(),
         };
         let feed = vec![FeedSection { title: "Quick picks".into(), label: None, thumbnail: None, more_browse_id: None, more_params: None, items: vec![YTItem::Song(song("y1"))] }];
         let rows = arrange_rows(&feed, Some(&snap), &Recommended::default());

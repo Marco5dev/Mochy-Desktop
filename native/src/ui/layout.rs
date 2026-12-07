@@ -380,6 +380,8 @@ impl<'a> El<'a> {
 
 pub(crate) struct Engine {
     tree: TaffyTree<usize>,
+    // where the phone's floating mini player and tabs begin, so a scroll view running under them can scroll its end clear
+    pub foot: Option<f32>,
 }
 
 impl Default for Engine {
@@ -387,7 +389,7 @@ impl Default for Engine {
     fn default() -> Self {
         let mut tree = TaffyTree::new();
         tree.disable_rounding();
-        Self { tree }
+        Self { tree, foot: None }
     }
 }
 
@@ -422,6 +424,19 @@ impl Engine {
         self.paint(root, node, (rect.x, rect.y), everything, p, hits, scrolls);
     }
 
+    // how far a scroll view can move, plus room for its end to clear the floating foot when it runs under it
+    fn scroll_reach(&self, layout: &taffy::Layout, rect: Rect, axis: Axis) -> f32 {
+        if axis == Axis::X {
+            return layout.scroll_width();
+        }
+        let cover = self.foot.map_or(0.0, |y| rect.bottom() - y);
+        if cover <= 0.0 || layout.scrollable_overflow_rect.is_reversed().y {
+            return layout.scroll_height();
+        }
+        let reach = layout.scrollable_overflow_rect.bottom() - layout.size.height + layout.border.top + layout.border.bottom;
+        (reach + cover).max(0.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint(&self, el: El<'_>, node: NodeId, origin: (f32, f32), clip: Rect, p: &mut Painter<'_>, hits: &mut Vec<Hit>, scrolls: &mut HashMap<Id, Scroll>) {
         let Ok(layout) = self.tree.layout(node) else { return };
@@ -444,7 +459,7 @@ impl Engine {
             // keep scroll bounds fresh even if scrolled off, without painting any children inside
             if let Some((id, axis)) = el.scroll {
                 let state = scrolls.entry(id).or_default();
-                state.max = if axis == Axis::Y { layout.scroll_height() } else { layout.scroll_width() };
+                state.max = self.scroll_reach(layout, rect, axis);
                 state.target = state.target.min(state.max);
                 state.offset = state.offset.min(state.max);
             }
@@ -490,7 +505,7 @@ impl Engine {
         let mut child_origin = (rect.x, rect.y);
         if let Some((id, axis)) = el.scroll {
             let state = scrolls.entry(id).or_default();
-            state.max = if axis == Axis::Y { layout.scroll_height() } else { layout.scroll_width() };
+            state.max = self.scroll_reach(layout, rect, axis);
             state.target = state.target.min(state.max);
             state.offset = state.offset.min(state.max);
             match axis {

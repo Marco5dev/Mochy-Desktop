@@ -5,6 +5,8 @@ pub struct Input {
     // where the pointer is in scene units, none while it's outside the window
     pub pointer: Option<(f32, f32)>,
     pub down: bool,
+    // a finger is on the glass, even while it scrolls rather than presses
+    pub touching: bool,
     // went down or came up since the last frame, and both at once is a quick click between frames
     pub pressed: bool,
     pub released: bool,

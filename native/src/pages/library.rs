@@ -68,6 +68,7 @@ pub struct LibraryPage {
     snapshot: Option<LibrarySnapshot>,
     // parsed once whenever a snapshot lands so every frame borrows from self with no allocation
     choices: Vec<Option<CoverChoice>>,
+    device_choices: Vec<Option<CoverChoice>>,
     picker: Option<String>,
     filter: usize,
     // a delete waiting for its second press
@@ -82,6 +83,7 @@ impl LibraryPage {
     // replaces the shown library when a fresh snapshot arrives from the backend
     pub fn accept(&mut self, snapshot: LibrarySnapshot) {
         self.choices = snapshot.playlists.iter().map(|p| parse_cover_choice(p.cover.as_deref())).collect();
+        self.device_choices = snapshot.device_playlists.iter().map(|p| parse_cover_choice(p.cover.as_deref())).collect();
         if let Some(open_id) = &self.picker {
             if !snapshot.playlists.iter().any(|p| &p.id == open_id) {
                 self.picker = None;
@@ -221,7 +223,8 @@ impl LibraryPage {
             _ => {
                 let mut remote = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
                 for (i, playlist) in snap.device_playlists.iter().enumerate() {
-                    remote = remote.child(device_tile(ui, covers, playlist, i, &mut action));
+                    let choice = this.device_choices.get(i).and_then(Option::as_ref);
+                    remote = remote.child(device_tile(ui, covers, playlist, choice, i, &mut action));
                 }
                 page = page.child(remote);
                 if snap.device_playlists.is_empty() {
@@ -517,7 +520,7 @@ fn playlist_tile<'a>(
         .child(col().margin(10.0, 0.0, 0.0, 0.0).min_w(0.0).child(text(playlist.name.as_str(), bold(13.5, TEXT).lines(1))).child(sub_row))
 }
 
-fn device_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistSummary, index: usize, action: &mut LibraryAction) -> El<'a> {
+fn device_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistSummary, choice: Option<&'a CoverChoice>, index: usize, action: &mut LibraryAction) -> El<'a> {
     let me = id_at("lib-device-playlist", index);
     if ui.context_clicked(me) {
         *action = LibraryAction::Menu(playlist_item(&playlist.id, &playlist.name));
@@ -525,13 +528,17 @@ fn device_tile<'a>(ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistS
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.0, 0.97);
     if ui.clicked(me) {
+        let cover = match choice {
+            Some(CoverChoice::Picked(path)) => Some(path.clone()),
+            _ => playlist.covers.first().cloned(),
+        };
         *action = LibraryAction::Open(Opened {
             id: CollectionId::Playlist(playlist.id.clone()),
             title: playlist.name.clone(),
-            cover: playlist.covers.first().cloned(),
+            cover,
         });
     }
-    let art = artwork::artwork(covers, artwork::summary_art(playlist, None), Shape::Rounded(ART_RADIUS), ART_SIZE, ART_SIZE)
+    let art = artwork::artwork(covers, artwork::summary_art(playlist, choice), Shape::Rounded(ART_RADIUS), ART_SIZE, ART_SIZE)
         .shadow(8.0 + 4.0 * h, 22.0 + 6.0 * h, Color::BLACK.with_alpha(0.38 + 0.14 * h))
         .scale(1.0 + 0.025 * h);
     let detail = match playlist.device_name.as_deref() {

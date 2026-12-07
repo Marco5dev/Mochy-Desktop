@@ -88,6 +88,21 @@ pub struct MirroredPlaylist {
     pub device_name: String,
     pub name: String,
     pub song_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+// one playlist received from a paired device or backup, carrying its cover choice or raw cover bytes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePlaylist {
+    pub id: String,
+    pub name: String,
+    pub song_ids: Vec<String>,
+    pub cover: Option<String>,
+    pub description: Option<String>,
+    pub cover_bytes: Option<Vec<u8>>,
 }
 
 // what a paired device's library said at the last sync, in this app's own terms
@@ -96,7 +111,7 @@ pub struct RemoteLibrary {
     pub songs: HashMap<String, SongItem>,
     pub liked: Vec<(String, i64)>,
     pub known: HashSet<String>,
-    pub playlists: Vec<(String, String, Vec<String>)>,
+    pub playlists: Vec<RemotePlaylist>,
     pub events: Vec<(String, i64)>,
 }
 
@@ -187,6 +202,9 @@ pub struct AppSettings {
     pub lyrics_glow: bool,
     pub animated_backgrounds: bool,
     pub lyrics_size: f64,
+    // default lyrics timing offset in milliseconds, positive advances lyrics earlier
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
     pub lyrics_position: String,
     pub lyrics_open: bool,
     pub player_volume: f64,
@@ -197,6 +215,9 @@ pub struct AppSettings {
     // folders whose songs play here and stream to paired devices (flac included)
     #[serde(default = "default_shared_folders")]
     pub shared_folders: Vec<String>,
+    // individual audio files imported in-place without copying, played straight from disk
+    #[serde(default)]
+    pub local_files: Vec<String>,
     #[serde(default = "default_true")]
     pub share_local_files: bool,
     // the name paired devices see, and empty means the computer's own name
@@ -221,6 +242,7 @@ impl Default for AppSettings {
             lyrics_glow: true,
             animated_backgrounds: true,
             lyrics_size: 1.0,
+            lyrics_offset_ms: 0,
             lyrics_position: "left".to_string(),
             lyrics_open: false,
             player_volume: 1.0,
@@ -232,6 +254,7 @@ impl Default for AppSettings {
                 .collect(),
             lyrics_providers_disabled: Vec::new(),
             shared_folders: default_shared_folders(),
+            local_files: Vec::new(),
             share_local_files: true,
             device_name: String::new(),
             hero_auto_turn: true,
@@ -311,6 +334,9 @@ struct StoreData {
     mirrored: Vec<MirroredPlaylist>,
     #[serde(default)]
     skips: Vec<Skip>,
+    // per-song lyrics timing offsets in milliseconds, positive advances lyrics earlier
+    #[serde(default)]
+    lyrics_offsets: HashMap<String, i32>,
     // keeps top-level fields from other builds intact when saving the shared file
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
@@ -349,6 +375,8 @@ pub struct LibrarySnapshot {
     pub gacha_pool: Vec<SongItem>,
     pub recap: MonthRecap,
     pub device_playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub lyrics_offsets: HashMap<String, i32>,
 }
 
 pub struct Library {
@@ -399,6 +427,27 @@ impl Library {
     // where picked playlist cover pictures are stored on disk
     pub fn covers_dir(&self) -> PathBuf {
         self.data_dir().join("playlist_covers")
+    }
+
+    // where synced covers for paired-device playlists are cached on disk
+    pub fn mirrored_covers_dir(&self) -> PathBuf {
+        self.data_dir().join("mirrored_covers")
+    }
+
+    // raw bytes and mime for a local playlist's custom picture cover, for LAN and cloud sync
+    pub async fn playlist_cover_bytes(&self, id: &str) -> Option<(Vec<u8>, &'static str)> {
+        let cover = self.data.read().await.playlists.iter().find(|p| p.id == id)?.cover.clone()?;
+        let path = Path::new(&cover);
+        if !path.is_absolute() || !path.is_file() {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            _ => "image/jpeg",
+        };
+        Some((bytes, mime))
     }
 
     fn remove_managed_cover(&self, cover: Option<&str>) {
@@ -637,8 +686,8 @@ impl Library {
         let now = Self::now_ms();
         let mut referenced: HashSet<String> = HashSet::new();
         referenced.extend(remote.liked.iter().map(|(id, _)| id.clone()));
-        for (_, _, ids) in &remote.playlists {
-            referenced.extend(ids.iter().cloned());
+        for p in &remote.playlists {
+            referenced.extend(p.song_ids.iter().cloned());
         }
         referenced.extend(remote.events.iter().map(|(id, _)| id.clone()));
         for id in &referenced {
@@ -669,19 +718,53 @@ impl Library {
             }
         }
 
+        let old_covers: Vec<String> = store
+            .mirrored
+            .iter()
+            .filter(|p| p.device_id == device_id)
+            .filter_map(|p| p.cover.clone())
+            .collect();
         store.mirrored.retain(|p| p.device_id != device_id);
-        for (pid, name, ids) in remote.playlists {
-            let ids: Vec<String> = ids.into_iter().filter(|id| store.songs.contains_key(id)).collect();
+        let mdir = self.mirrored_covers_dir();
+        let mut kept_covers: HashSet<String> = HashSet::new();
+        for p in remote.playlists {
+            let ids: Vec<String> = p.song_ids.into_iter().filter(|id| store.songs.contains_key(id)).collect();
             if ids.is_empty() {
                 continue;
             }
+            let cover = if let Some(bytes) = p.cover_bytes.filter(|b| !b.is_empty()) {
+                let _ = fs::create_dir_all(&mdir);
+                let safe_dev: String = device_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let safe_pid: String = p.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "png" } else if bytes.starts_with(b"RIFF") { "webp" } else { "jpg" };
+                let dest = mdir.join(format!("{safe_dev}.{safe_pid}.{ext}"));
+                if fs::write(&dest, &bytes).is_ok() {
+                    let s = dest.to_string_lossy().into_owned();
+                    kept_covers.insert(s.clone());
+                    Some(s)
+                } else {
+                    p.cover
+                }
+            } else {
+                if let Some(c) = &p.cover {
+                    kept_covers.insert(c.clone());
+                }
+                p.cover
+            };
             store.mirrored.push(MirroredPlaylist {
-                id: format!("link:{}:{}", device_id, pid),
+                id: format!("link:{}:{}", device_id, p.id),
                 device_id: device_id.to_string(),
                 device_name: device_name.to_string(),
-                name,
+                name: p.name,
                 song_ids: ids,
+                cover,
+                description: p.description,
             });
+        }
+        for old in old_covers {
+            if !kept_covers.contains(&old) && Path::new(&old).starts_with(&mdir) {
+                let _ = fs::remove_file(&old);
+            }
         }
 
         let mut have: HashSet<(String, i64)> = store.events.iter().map(|e| (e.song_id.clone(), e.played_at)).collect();
@@ -702,6 +785,10 @@ impl Library {
         changed += added.len();
         store.events.extend(added);
         store.events.sort_by_key(|e| e.played_at);
+        if store.events.len() > MAX_EVENTS {
+            let drop = store.events.len() - MAX_EVENTS;
+            store.events.drain(..drop);
+        }
         self.save(&store).await;
         changed
     }
@@ -761,7 +848,18 @@ impl Library {
             .iter()
             .map(|p| {
                 ids.extend(p.song_ids.iter().map(|s| s.as_str()));
-                serde_json::json!({ "id": p.id, "name": p.name, "songIds": p.song_ids })
+                let mut obj = serde_json::json!({ "id": p.id, "name": p.name, "songIds": p.song_ids });
+                if let Some(desc) = &p.description {
+                    obj["description"] = serde_json::json!(desc);
+                }
+                if let Some(cover) = &p.cover {
+                    if let Some(data_uri) = cover_as_data_uri(cover) {
+                        obj["cover"] = serde_json::json!(data_uri);
+                    } else {
+                        obj["cover"] = serde_json::json!(cover);
+                    }
+                }
+                obj
             })
             .collect();
         let events: Vec<serde_json::Value> = store
@@ -784,6 +882,14 @@ impl Library {
 
     pub async fn forget_device(&self, device_id: &str) {
         let mut store = self.data.write().await;
+        let mdir = self.mirrored_covers_dir();
+        for p in store.mirrored.iter().filter(|p| p.device_id == device_id) {
+            if let Some(c) = &p.cover {
+                if Path::new(c).starts_with(&mdir) {
+                    let _ = fs::remove_file(c);
+                }
+            }
+        }
         store.mirrored.retain(|p| p.device_id != device_id);
         self.save(&store).await;
     }
@@ -927,11 +1033,39 @@ impl Library {
 
     pub async fn export_json(&self) -> Result<String, String> {
         let store = self.data.read().await;
-        serde_json::to_string_pretty(&*store).map_err(|e| e.to_string())
+        let mut value = serde_json::to_value(&*store).map_err(|e| e.to_string())?;
+        // embed custom playlist cover files as base64 so backups carry covers across machines
+        let mut cover_map = serde_json::Map::new();
+        for p in &store.playlists {
+            if let Some(uri) = p.cover.as_deref().and_then(cover_as_data_uri) {
+                cover_map.insert(p.id.clone(), serde_json::Value::String(uri));
+            }
+        }
+        if !cover_map.is_empty() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("playlistCoverData".into(), serde_json::Value::Object(cover_map));
+            }
+        }
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
     }
 
     pub async fn import_json(&self, raw: &str) -> Result<LibrarySnapshot, String> {
-        let parsed: StoreData = serde_json::from_str(raw).map_err(|e| format!("Invalid backup file: {}", e))?;
+        let mut parsed: StoreData = serde_json::from_str(raw).map_err(|e| format!("Invalid backup file: {}", e))?;
+        if let Some(serde_json::Value::Object(map)) = parsed.extra.remove("playlistCoverData") {
+            let dir = self.covers_dir();
+            let _ = fs::create_dir_all(&dir);
+            for p in &mut parsed.playlists {
+                if let Some(uri) = map.get(&p.id).and_then(|v| v.as_str()) {
+                    if let Some((bytes, ext)) = decode_data_uri(uri) {
+                        let safe: String = p.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                        let dest = dir.join(format!("img.{safe}.restored.{ext}"));
+                        if fs::write(&dest, &bytes).is_ok() {
+                            p.cover = Some(dest.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
         {
             let mut store = self.data.write().await;
             *store = parsed;
@@ -1014,8 +1148,8 @@ impl Library {
                     .filter(|t| !t.is_empty())
                     .take(4)
                     .collect(),
-                cover: None,
-                description: None,
+                cover: p.cover.clone(),
+                description: p.description.clone(),
                 device_name: Some(p.device_name.clone()),
                 device_id: Some(p.device_id.clone()),
             })
@@ -1151,7 +1285,20 @@ impl Library {
             gacha_pool,
             recap,
             device_playlists,
+            lyrics_offsets: store.lyrics_offsets.clone(),
         }
+    }
+
+    // saves or clears a per-song lyrics timing offset in milliseconds
+    pub async fn set_lyrics_offset(&self, song_id: &str, offset_ms: i32) {
+        let clamped = offset_ms.clamp(-15_000, 15_000);
+        let mut store = self.data.write().await;
+        if clamped == 0 {
+            store.lyrics_offsets.remove(song_id);
+        } else {
+            store.lyrics_offsets.insert(song_id.to_string(), clamped);
+        }
+        self.save(&store).await;
     }
 
     pub async fn songs_by_ids(&self, ids: &[String]) -> Vec<SongItem> {
@@ -1179,13 +1326,49 @@ impl Library {
                 .iter()
                 .filter_map(|sid| store.songs.get(sid).map(|s| s.item.clone()))
                 .collect();
-            return Some((p.name.clone(), None, None, songs));
+            return Some((p.name.clone(), p.cover.clone(), p.description.clone(), songs));
         }
         None
     }
 }
 
 const DAY_MS: i64 = 86_400_000;
+const MAX_EVENTS: usize = 50_000;
+const MAX_SYNC_COVER_BYTES: usize = 512 * 1024;
+
+// encodes a local playlist cover file as a data URI for portable sync and backups
+pub fn cover_as_data_uri(cover: &str) -> Option<String> {
+    use base64::Engine;
+    let path = Path::new(cover);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SYNC_COVER_BYTES {
+        return None;
+    }
+    let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+// decodes a base64 data URI back into image bytes and extension
+pub fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, &'static str)> {
+    use base64::Engine;
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(";base64,")?;
+    let ext = match meta {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => "jpg",
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body.trim()).ok()?;
+    (!bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024).then_some((bytes, ext))
+}
 
 // a fresh id for a playlist about to be made
 pub fn new_playlist_id() -> String {

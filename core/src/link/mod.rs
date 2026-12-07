@@ -353,10 +353,10 @@ pub struct LinkHub {
     strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
+    // last playlists fingerprint pushed to each paired device so cover/name edits sync promptly over LAN
+    pushed_lists: RwLock<HashMap<String, String>>,
+    // single shared http client for LAN calls, cloud sync, and long song transfers (uses read_timeout + per-request timeouts)
     client: reqwest::Client,
-    slow: reqwest::Client,
-    // for a song file there's no limit on the whole transfer, a long flac plays for as long as it plays
-    stream: reqwest::Client,
     // where events go, the native app's ui, set once when the link starts
     events: OnceLock<EventSink>,
     // the app's own version, which the phone shows next to this computer's name
@@ -498,19 +498,8 @@ impl LinkHub {
         }
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
-        let slow = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(180))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
-        let stream = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
             .read_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
             .no_proxy()
             .build()
             .unwrap_or_default();
@@ -545,9 +534,8 @@ impl LinkHub {
             returned: Mutex::new(HashSet::new()),
             strikes: std::sync::Mutex::new(HashMap::new()),
             synced_lib: RwLock::new(HashMap::new()),
+            pushed_lists: RwLock::new(HashMap::new()),
             client,
-            slow,
-            stream,
             events: OnceLock::new(),
             app_version: OnceLock::new(),
             name_cache: std::sync::RwLock::new(computer_name()),
@@ -859,6 +847,10 @@ impl LinkHub {
             }
             p if p.starts_with("/art/") => match self.local.art(&p["/art/".len()..]).await {
                 Some((bytes, mime)) => Response::bytes(bytes, &mime).with_header("Cache-Control", "max-age=86400"),
+                None => Response::status(404, ""),
+            },
+            p if p.starts_with("/playlist-cover/") => match self.library.playlist_cover_bytes(&p["/playlist-cover/".len()..]).await {
+                Some((bytes, mime)) => Response::bytes(bytes, mime).with_header("Cache-Control", "max-age=86400"),
                 None => Response::status(404, ""),
             },
             "/changes" if req.method == "POST" => {
@@ -1631,7 +1623,9 @@ impl LinkHub {
             let mark = marks.get(id).cloned();
             hello.get("lib").and_then(|v| v.as_str()).map(|l| Some(l.to_string()) != mark).unwrap_or(false)
         };
-        let ours = head > device.pushed_seq;
+        let playlists_now = playlists_mark(&self.library.own_playlists().await);
+        let lists_changed = self.pushed_lists.read().await.get(id).is_some_and(|prev| *prev != playlists_now);
+        let ours = head > device.pushed_seq || lists_changed;
         let came_back = self.returned.lock().await.remove(id);
         if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || ours) && since > MIN_SYNC_GAP_MS) {
             let _ = self.sync(id).await;
@@ -1687,11 +1681,13 @@ impl LinkHub {
             let first = device.last_sync_at == 0;
             let extra = if first { self.library.all_liked().await } else { Vec::new() };
             let playlists = self.library.own_playlists().await;
+            let list_mark = playlists_mark(&playlists);
             if !entries.is_empty() || !extra.is_empty() || !playlists.is_empty() {
                 let body = snapshot::changes_body(&entries, &songs, &extra, &playlists);
                 let sent = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)).send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => {
+                        self.pushed_lists.write().await.insert(id.to_string(), list_mark);
                         summary.push(format!("sent {} changes", entries.len() + extra.len()));
                     }
                     Ok(r) if r.status().as_u16() == 403 => {}
@@ -1704,7 +1700,7 @@ impl LinkHub {
             let window = if first { 365 } else { 120 };
             let events_since = device.events_mark.max(now_ms() - window * 86_400_000);
             let remote = if device.kind == KIND {
-                let r = self.signed(&self.slow, format!("{}/library.json", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.client, format!("{}/library.json", base), (&live.id, &live.key), None).timeout(Duration::from_secs(180)).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else {
@@ -1712,7 +1708,7 @@ impl LinkHub {
                     Some(snapshot::read_json(&v, id))
                 }
             } else {
-                let r = self.signed(&self.slow, format!("{}/library", base), (&live.id, &live.key), None).send().await.map_err(|e| e.to_string())?;
+                let r = self.signed(&self.client, format!("{}/library", base), (&live.id, &live.key), None).timeout(Duration::from_secs(180)).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
                     None
                 } else if !r.status().is_success() {
@@ -1733,7 +1729,24 @@ impl LinkHub {
                     Some(read)
                 }
             };
-            if let Some(remote) = remote {
+            if let Some(mut remote) = remote {
+                // fetch any phone-local custom playlist cover images over LAN so they stay cached offline too
+                for pl in &mut remote.playlists {
+                    if pl.cover_bytes.is_none() && pl.cover.as_deref().is_some_and(|c| c.starts_with("link-playlist-art:")) {
+                        for ep in [format!("/playlist-cover/{}", pl.id), format!("/cover/playlist/{}", pl.id)] {
+                            if let Ok(resp) = self.signed(&self.client, format!("{}{}", base, ep), (&live.id, &live.key), None).send().await {
+                                if resp.status().is_success() {
+                                    if let Ok(bytes) = resp.bytes().await {
+                                        if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                                            pl.cover_bytes = Some(bytes.to_vec());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (songs, liked, lists) = self.take_library(&device, remote).await;
                 summary.push(format!("{} likes, {} playlists", liked, lists));
                 self.pull_files(id, &base, &live.key, Some(&songs)).await;
@@ -1753,7 +1766,7 @@ impl LinkHub {
     async fn take_library(&self, device: &PairedDevice, mut remote: RemoteLibrary) -> (HashMap<String, SongItem>, usize, usize) {
         // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
         let echo = format!("pc:{}:", self.id());
-        remote.playlists.retain(|(pid, _, _)| !pid.starts_with(&echo));
+        remote.playlists.retain(|p| !p.id.starts_with(&echo));
         let newest = remote.events.iter().map(|(_, at)| *at).max().unwrap_or(device.events_mark);
         let songs = remote.songs.clone();
         let liked = remote.liked.len();
@@ -1865,7 +1878,7 @@ impl LinkHub {
         let mut total: Option<u64> = None;
         let mut misses = 0usize;
         loop {
-            let asked = self.stream.get(&url).header("Range", format!("bytes={}-{}", at, at + COPY_PIECE - 1)).timeout(Duration::from_secs(60)).send().await;
+            let asked = self.client.get(&url).header("Range", format!("bytes={}-{}", at, at + COPY_PIECE - 1)).timeout(Duration::from_secs(60)).send().await;
             let before = at;
             match asked {
                 Ok(answer) if answer.status().is_success() => {
@@ -1911,8 +1924,8 @@ impl LinkHub {
         file.flush().await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
         drop(file);
         tokio::fs::rename(&part, &target).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
-        let folders = self.library.get_settings().await.shared_folders;
-        self.local.rescan(folders).await;
+        let settings = self.library.get_settings().await;
+        self.local.rescan(settings.shared_folders, settings.local_files).await;
         Ok(format!("Copied \u{201c}{}\u{201d} to this computer.", song.title))
     }
 
@@ -1942,7 +1955,7 @@ impl LinkHub {
     }
 
     pub fn stream_client(&self) -> &reqwest::Client {
-        &self.stream
+        &self.client
     }
 
     // steering another device
@@ -2181,7 +2194,7 @@ impl LinkHub {
         let now = now_ms();
         let every = account.every_ms();
         let (auto, phone_id, phone_name) = (account.auto, account.from.clone(), account.phone.clone());
-        let mut cloud = cloud::Cloud { account: &mut account, client: &self.slow };
+        let mut cloud = cloud::Cloud { account: &mut account, client: &self.client };
 
         if auto && now - state.upload_checked_at >= every {
             state.upload_checked_at = now;
@@ -2247,9 +2260,25 @@ impl LinkHub {
         let read = tokio::task::spawn_blocking(move || {
             let db = cloud::zip_entry(&zip, "database/library.db").ok_or("the backup has no library in it")?;
             std::fs::write(&temp, db).map_err(|e| e.to_string())?;
-            let out = snapshot::read(&temp, &device_id, events_since).map_err(|e| e.to_string());
+            let mut out = snapshot::read(&temp, &device_id, events_since).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&temp);
-            out
+            // attach any playlist cover images bundled in the phone's backup zip
+            if let Some(entries) = cloud::zip_entries(&zip) {
+                for pl in &mut out.playlists {
+                    if pl.cover_bytes.is_some() {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = entries.iter().find(|(name, data)| {
+                        let lower = name.to_ascii_lowercase();
+                        let is_img = lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp");
+                        let in_covers = lower.contains("cover") || lower.contains("playlist");
+                        is_img && in_covers && name.contains(&pl.id) && !data.is_empty() && data.len() <= 2 * 1024 * 1024
+                    }) {
+                        pl.cover_bytes = Some(bytes.clone());
+                    }
+                }
+            }
+            Ok::<_, String>(out)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -2277,13 +2306,15 @@ fn cloud_label_of(state: &CloudState, devices: &[PairedDevice]) -> Option<String
     Some(format!("Keeps in step with {phone} through {kind} while you're apart"))
 }
 
-// a short sum of this computer's playlists, so one renamed or reordered is uploaded even with no likes or plays since
+// a short sum of this computer's playlists, so one renamed, reordered or recoved is uploaded even with no likes or plays since
 fn playlists_mark(playlists: &[(LocalPlaylist, Vec<SongItem>)]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (list, songs) in playlists {
         list.id.hash(&mut hasher);
         list.name.hash(&mut hasher);
+        list.cover.hash(&mut hasher);
+        list.description.hash(&mut hasher);
         for song in songs {
             song.id.hash(&mut hasher);
         }

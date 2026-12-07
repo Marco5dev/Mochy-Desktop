@@ -524,11 +524,12 @@ impl Scene {
         let (mask_size, color_size) = (text.mask_size() as f32, text.color_size() as f32);
         for g in &laid.glyphs {
             let Some(slot) = text.glyph(g.key) else { continue };
-            let gx = (ox + g.x + slot.left) as f32;
-            let gy = (oy + g.y - slot.top) as f32;
-            let (w, h) = (slot.w as f32, slot.h as f32);
+            // extend 0.5px into the glyph's zeroed atlas border so scaled or subpixel glyphs feather cleanly instead of clipping at the quad edge
+            let gx = (ox + g.x + slot.left) as f32 - 0.5;
+            let gy = (oy + g.y - slot.top) as f32 - 0.5;
+            let (w, h) = (slot.w as f32 + 1.0, slot.h as f32 + 1.0);
             let atlas = if slot.color { color_size } else { mask_size };
-            let (u, v) = (slot.x as f32 / atlas, slot.y as f32 / atlas);
+            let (u, v) = ((slot.x as f32 - 0.5) / atlas, (slot.y as f32 - 0.5) / atlas);
             let quad = Quad {
                 rect: [gx, gy, w, h],
                 radii: [0.0; 4],
@@ -556,13 +557,13 @@ impl Scene {
             let wanted = look(&at);
             // colour glyphs (emoji) can't be tinted or swept, so they keep the plain path's look
             let Some(slot) = text.glyph(g.key).filter(|slot| !slot.color) else { continue };
-            let (w, h) = (slot.w as f32, slot.h as f32);
-            let (gx, gy) = (ox + (g.x + slot.left) as f32, oy + (g.y - slot.top) as f32);
+            let (w, h) = (slot.w as f32 + 1.0, slot.h as f32 + 1.0);
+            let (gx, gy) = (ox + (g.x + slot.left) as f32 - 0.5, oy + (g.y - slot.top) as f32 - 0.5);
             // grown about the middle of its advance on the baseline, then moved
             let (px, py) = (ox + (g.left + g.advance * 0.5) * scale, oy + g.y as f32);
             let k = wanted.scale;
             let rect = [px + (gx - px) * k + wanted.dx * scale, py + (gy - py) * k + wanted.dy * scale, w * k, h * k];
-            let (u, v) = (slot.x as f32 / mask_size, slot.y as f32 / mask_size);
+            let (u, v) = ((slot.x as f32 - 0.5) / mask_size, (slot.y as f32 - 0.5) / mask_size);
             let (kind, color2, grad) = match wanted.sweep {
                 Some((from, to, end)) => (KIND_GLYPH_SWEEP, end.premul(), [ox + from * scale, 0.0, ox + to * scale, 0.0]),
                 None => (KIND_GLYPH, [0.0; 4], [0.0; 4]),
@@ -616,10 +617,10 @@ impl Scene {
     pub(crate) fn mask(&mut self, text: &TextSystem, slot: GlyphSlot, x: f32, y: f32, color: Color) {
         let (clip, clip_radius) = self.clip();
         let atlas = text.mask_size() as f32;
-        let (w, h) = (slot.w as f32, slot.h as f32);
-        let (u, v) = (slot.x as f32 / atlas, slot.y as f32 / atlas);
+        let (w, h) = (slot.w as f32 + 1.0, slot.h as f32 + 1.0);
+        let (u, v) = ((slot.x as f32 - 0.5) / atlas, (slot.y as f32 - 0.5) / atlas);
         let quad = Quad {
-            rect: [x, y, w, h],
+            rect: [x - 0.5, y - 0.5, w, h],
             radii: [0.0; 4],
             color: color.premul(),
             color2: [0.0; 4],

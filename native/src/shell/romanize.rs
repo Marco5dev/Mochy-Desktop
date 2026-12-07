@@ -7,6 +7,7 @@ use mochy_core::lyrics::models::{Lyrics, Ruby};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Script {
@@ -132,21 +133,24 @@ pub fn reading_line(text: &str, ruby: &[Ruby]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// the ipadic dictionary is kept only while needed so going to the background can free its memory
-static SEGMENTER: Mutex<Option<Arc<Segmenter>>> = Mutex::new(None);
+// the ipadic dictionary (~35-50mb) is kept only while recently used so idle sessions and background windows release its memory
+const DICT_IDLE_TTL: Duration = Duration::from_secs(30);
+static SEGMENTER: Mutex<Option<(Arc<Segmenter>, Instant)>> = Mutex::new(None);
 static SEGMENTER_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn segmenter() -> Option<Arc<Segmenter>> {
     if SEGMENTER_FAILED.load(Ordering::Relaxed) {
         return None;
     }
+    let now = Instant::now();
     let mut slot = SEGMENTER.lock().ok()?;
-    if let Some(seg) = slot.as_ref() {
+    if let Some((seg, last_used)) = slot.as_mut() {
+        *last_used = now;
         return Some(seg.clone());
     }
     match load_dictionary("embedded://ipadic").ok().map(|d| Arc::new(Segmenter::new(Mode::Normal, d, None))) {
         Some(seg) => {
-            *slot = Some(seg.clone());
+            *slot = Some((seg.clone(), now));
             Some(seg)
         }
         None => {
@@ -154,6 +158,21 @@ fn segmenter() -> Option<Arc<Segmenter>> {
             None
         }
     }
+}
+
+pub fn is_loaded() -> bool {
+    SEGMENTER.lock().map(|s| s.is_some()).unwrap_or(false)
+}
+
+// unloads the japanese dictionary if it has been idle for a while, returning true when freed
+pub fn sweep_idle() -> bool {
+    let Ok(mut slot) = SEGMENTER.lock() else { return false };
+    let expired = slot.as_ref().is_some_and(|(_, last_used)| last_used.elapsed() >= DICT_IDLE_TTL);
+    if expired {
+        *slot = None;
+        return true;
+    }
+    false
 }
 
 // frees the japanese dictionary while the app sits in the background and reloads it lazily next time
