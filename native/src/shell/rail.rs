@@ -55,6 +55,7 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
     // liked, then your playlists and the device playlists you put among them, then a new one
     let mut playlists = col()
         .scroll_y(id("rail-scroll"))
+        .no_scrollbar()
         .grow(1.0)
         .min_h(0.0)
         .w_full()
