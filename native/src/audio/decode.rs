@@ -377,7 +377,11 @@ fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("This song has no sound in it.")?.clone();
     let decoder = codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        .map_err(|_| "This song comes in a format the app can't play yet.".to_string())?;
+        .map_err(|e| {
+            // the popup stays plain, the log keeps symphonia's own reason (e.g. "aac: aac too complex" for he-aac)
+            crate::diag::log(&format!("no decoder for codec {:?}: {e}", params.codec));
+            "This song comes in a format the app can't play yet.".to_string()
+        })?;
     let in_rate = params.sample_rate.unwrap_or(44_100);
     let channels = params.channels.as_ref().map(|c| c.count()).filter(|&n| n > 0);
     let meta = super::DecodedMeta {

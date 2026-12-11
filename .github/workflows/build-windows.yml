@@ -1,0 +1,31 @@
+# one-click windows x64 build for testing a fix, without touching the release workflow
+name: Build Windows (test)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ fix/** ]
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: x86_64-pc-windows-msvc
+
+      - name: Build
+        working-directory: native
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mochy-windows-x64
+          path: native/target/x86_64-pc-windows-msvc/release/mochy-native.exe

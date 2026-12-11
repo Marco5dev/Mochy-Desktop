@@ -1314,10 +1314,11 @@ impl InnerTube {
             .get("adaptiveFormats")
             .array()
             .iter()
+            // only what the decoder can open: symphonia's aac is lc only, so he-aac (itag 139, mp4a.40.5),
+            // xhe-aac and dolby ec-3/ac-3 in mp4 would fail with "a format the app can't play yet"
             .filter(|f| {
                 let mime = f.get("mimeType").string().unwrap_or_default();
-                (mime.starts_with("audio/mp4") || mime.starts_with("audio/webm"))
-                    && f.get("url").string().is_some()
+                playable_codec(&mime).is_some() && f.get("url").string().is_some()
             })
             .collect();
 
@@ -1368,11 +1369,7 @@ impl InnerTube {
 
         let url = format.get("url").string()?;
         let mime = format.get("mimeType").string().unwrap_or_default();
-        let codec = if mime.starts_with("audio/mp4") {
-            "AAC".to_string()
-        } else {
-            "Opus".to_string()
-        };
+        let codec = playable_codec(&mime)?.to_string();
         let sample_rate = format.get("audioSampleRate").int();
         let format_label = match sample_rate {
             Some(sr) => format!("{} · {:.1} kHz", codec, (sr as f64) / 1000.0),
@@ -1951,9 +1948,35 @@ fn split_artists(raw: &str) -> Vec<String> {
         .collect()
 }
 
+// the codec a youtube audio format decodes as, or none when the app's decoder can't open it
+// (youtube writes these as `audio/mp4; codecs="mp4a.40.2"` and `audio/webm; codecs="opus"`)
+fn playable_codec(mime: &str) -> Option<&'static str> {
+    let mime = mime.to_ascii_lowercase();
+    let codecs = mime.split_once("codecs=").map(|(_, c)| c.trim_matches(|c: char| c == '"' || c.is_whitespace())).unwrap_or("");
+    if mime.starts_with("audio/mp4") {
+        // aac-lc only; an mp4 without a codecs parameter is assumed to be the classic lc stream
+        (codecs.is_empty() || codecs == "mp4a.40.2").then_some("AAC")
+    } else if mime.starts_with("audio/webm") {
+        (codecs.is_empty() || codecs == "opus").then_some("Opus")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_formats_the_decoder_opens_are_picked() {
+        assert_eq!(playable_codec("audio/mp4; codecs=\"mp4a.40.2\""), Some("AAC"));
+        assert_eq!(playable_codec("audio/webm; codecs=\"opus\""), Some("Opus"));
+        assert_eq!(playable_codec("audio/mp4; codecs=\"mp4a.40.5\""), None);
+        assert_eq!(playable_codec("audio/mp4; codecs=\"ec-3\""), None);
+        assert_eq!(playable_codec("audio/mp4; codecs=\"ac-3\""), None);
+        assert_eq!(playable_codec("audio/mp4; codecs=\"mp4a.40.42\""), None);
+        assert_eq!(playable_codec("video/mp4; codecs=\"avc1.4d401e\""), None);
+    }
 
     // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
     #[tokio::test]
