@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const PASSCODE_LENGTH: usize = 6;
 const ROUNDS: u32 = 120_000;
@@ -35,6 +35,9 @@ pub struct Profile {
     pub failed_tries: u32,
     #[serde(default)]
     pub locked_until: i64,
+    // the profile's picture, a copy kept in its own folder so the original can move or go
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 impl Profile {
@@ -92,7 +95,7 @@ pub fn load() -> Registry {
     let mut reg: Registry = fs::read_to_string(registry_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     if !reg.profiles.iter().any(|p| p.id == PRIMARY) {
         let name = whoami::realname().ok().and_then(|n| n.split_whitespace().next().map(str::to_string)).filter(|n| !n.is_empty()).unwrap_or_else(|| "You".into());
-        reg.profiles.insert(0, Profile { id: PRIMARY.into(), name, created_at: now_ms(), tint: 0, passcode: None, failed_tries: 0, locked_until: 0 });
+        reg.profiles.insert(0, Profile { id: PRIMARY.into(), name, created_at: now_ms(), tint: 0, passcode: None, failed_tries: 0, locked_until: 0, avatar: None });
     }
     if !reg.profiles.iter().any(|p| p.id == reg.active) {
         reg.active = PRIMARY.into();
@@ -128,7 +131,7 @@ pub fn create(name: &str) -> Result<Profile, String> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     let tint = [0xff5c8a, 0x5cc8ff, 0xffb85c, 0x7cdb8a, 0xb28cff, 0xff8a5c][reg.profiles.len() % 6];
-    let profile = Profile { id, name: name.chars().take(32).collect(), created_at: now_ms(), tint, passcode: None, failed_tries: 0, locked_until: 0 };
+    let profile = Profile { id, name: name.chars().take(32).collect(), created_at: now_ms(), tint, passcode: None, failed_tries: 0, locked_until: 0, avatar: None };
     reg.profiles.push(profile.clone());
     save(&reg)?;
     let _ = fs::create_dir_all(data_dir(&profile.id));
@@ -144,6 +147,43 @@ pub fn rename(id: &str, name: &str) -> Result<(), String> {
     }
     p.name = name.chars().take(32).collect();
     save(&reg)
+}
+
+// sets a profile's picture from a file the person picked, or clears it with none
+//
+// the picture is copied into the profile's folder under a new name each time, so a cover cache keyed by path
+// never shows the old one, and the previous copies are cleared away
+pub fn set_avatar(id: &str, source: Option<&Path>) -> Result<Option<String>, String> {
+    let mut reg = load();
+    let p = reg.profiles.iter_mut().find(|p| p.id == id).ok_or("That profile is gone.")?;
+    let dir = data_dir(id);
+    let _ = fs::create_dir_all(&dir);
+    let fresh = match source {
+        Some(src) => {
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                .ok_or("Pick a PNG, JPEG or WebP picture.")?;
+            let dest = dir.join(format!("avatar-{}.{ext}", now_ms()));
+            fs::copy(src, &dest).map_err(|e| format!("Couldn't copy that picture ({e})."))?;
+            Some(dest.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("avatar-") && fresh.as_deref() != Some(path.to_string_lossy().as_ref()) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    p.avatar = fresh.clone();
+    save(&reg)?;
+    Ok(fresh)
 }
 
 // deletes a profile and everything in its folder, but the open one and the first one can't go
@@ -248,5 +288,33 @@ mod tests {
         assert_ne!(stored.hash, "123456");
         assert!(matches("123456", &stored));
         assert!(!matches("654321", &stored));
+    }
+
+    #[test]
+    fn a_picture_is_copied_in_replaced_and_cleared() {
+        let root = std::env::temp_dir().join(format!("mochy-avatar-test-{}", now_ms()));
+        std::env::set_var("MOCHY_DATA_DIR", &root);
+        let reg = load();
+        save(&reg).unwrap();
+        let id = reg.active.clone();
+        let src = root.join("pick.PNG");
+        fs::write(&src, b"first").unwrap();
+
+        let first = set_avatar(&id, Some(&src)).unwrap().unwrap();
+        assert!(first.ends_with(".png"));
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(load().profiles[0].avatar.as_deref(), Some(first.as_str()));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&src, b"second").unwrap();
+        let second = set_avatar(&id, Some(&src)).unwrap().unwrap();
+        assert_ne!(first, second, "a new name each time so the cover cache shows the new one");
+        assert!(!Path::new(&first).exists(), "the old copy is cleared away");
+
+        assert!(set_avatar(&id, Some(&root.join("notes.txt"))).is_err());
+        assert_eq!(set_avatar(&id, None).unwrap(), None);
+        assert!(!Path::new(&second).exists());
+        assert_eq!(load().profiles[0].avatar, None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

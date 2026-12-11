@@ -85,6 +85,7 @@ pub(crate) struct OnboardingUi {
     // phone sync tracking
     sync_started_at: Option<f32>,
     sync_finished: bool,
+    syncing_id: Option<String>,
     known_devices: usize,
     // welcome swipe gesture state
     swipe_drag_x: Option<f32>,
@@ -115,6 +116,7 @@ impl Default for OnboardingUi {
             avatar_rx: None,
             sync_started_at: None,
             sync_finished: false,
+            syncing_id: None,
             known_devices: 0,
             swipe_drag_x: None,
             swipe_progress: 0.0,
@@ -212,16 +214,19 @@ impl OnboardingUi {
 
     pub(crate) fn on_paired(&mut self, dev_id: String, backend: &crate::backend::Backend) {
         if self.open && self.phone_modal == PhoneModal::Connect {
+            self.syncing_id = Some(dev_id.clone());
             self.phone_modal = PhoneModal::Syncing;
             self.modal_at = None;
             self.sync_started_at = None;
             self.sync_finished = false;
+            // the code has done its job, so the computer stops waiting on the wi-fi for another one
+            backend.link_close_pairing();
             backend.link_sync(dev_id);
         }
     }
 
-    pub(crate) fn on_synced(&mut self) {
-        if self.open && self.phone_modal == PhoneModal::Syncing {
+    pub(crate) fn on_synced(&mut self, dev_id: &str) {
+        if self.open && self.phone_modal == PhoneModal::Syncing && self.syncing_id.as_deref().map_or(true, |id| id == dev_id) {
             self.sync_finished = true;
         }
     }
@@ -332,12 +337,18 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 fn finish_onboarding(shell: &mut Shell) {
     let name = shell.onboarding.username.trim().to_string();
     set_pref(&mut shell.settings, &["onboarding", "completed"], json!(true));
+    let active = shell.profiles.active().cloned();
     if !name.is_empty() {
         set_pref(&mut shell.settings, &["profile", "name"], json!(name.clone()));
         shell.home.set_greeting_name(&name);
+        // the profile itself carries the name the settings page and the who's listening screen show
+        if let Some(p) = active.as_ref().filter(|p| p.name != name) {
+            shell.backend.profile(crate::backend::ProfileEdit::Rename { id: p.id.clone(), name: name.clone() });
+        }
     }
-    if let Some(av) = shell.onboarding.avatar_path.clone() {
-        set_pref(&mut shell.settings, &["profile", "avatarPath"], json!(av));
+    // the picture goes on the profile, where the sidebar, settings and the profile picker read it from
+    if let (Some(av), Some(p)) = (shell.onboarding.avatar_path.clone(), active.as_ref()) {
+        shell.backend.profile(crate::backend::ProfileEdit::Avatar { id: p.id.clone(), path: Some(av) });
     }
     shell.backend.update_settings(shell.settings.clone());
     shell.onboarding.open = false;

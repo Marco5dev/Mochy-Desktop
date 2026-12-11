@@ -42,7 +42,7 @@ pub use phone::Insets;
 pub use window_controls::WindowRequest;
 
 use crate::audio::Player;
-use crate::backend::{Backend, CollectionId, LibraryReply, LinkReply, Pixels, PlaylistEdit, Reply, StorageStats, Wake};
+use crate::backend::{Backend, CollectionId, LibraryReply, LinkReply, Pixels, PlaylistEdit, ProfileEdit, Reply, StorageStats, Wake};
 use alert::Alert;
 use integrations::Integrations;
 use mochy_core::lyrics::models::LyricsProvider;
@@ -716,6 +716,7 @@ impl Shell {
                 self.settings = s;
                 self.settings_ui.devices.device_name_synced = false;
                 self.apply_settings();
+                self.adopt_onboarding_picture();
                 // if a controlling phone toggled video or cover quality remotely, start or refresh the stream right away
                 let now_yt = settings_prefs::yt_video_enabled(&self.settings);
                 let now_canvas = settings_prefs::animated_covers_enabled(&self.settings);
@@ -813,6 +814,7 @@ impl Shell {
                 LinkReply::Command(cmd) => remote::handle_command(self, cmd),
                 LinkReply::Toast(msg) | LinkReply::RemoteError(msg) => self.toast(msg),
                 LinkReply::PairResult(Ok(dev)) => {
+                    self.onboarding.on_paired(dev.id.clone(), &self.backend);
                     self.settings_ui.devices.on_paired(dev.name.clone());
                     self.toast(format!("Paired with {}.", dev.name));
                 }
@@ -823,8 +825,20 @@ impl Shell {
                     self.settings_ui.devices.pair_note = Some((err, true));
                 }
                 LinkReply::PairingResult(Ok(_)) => {}
-                LinkReply::SyncResult { result: Ok(msg), .. } => self.toast(msg),
-                LinkReply::SyncResult { result: Err(err), .. } => self.toast(err),
+                LinkReply::Paired { id, name } => {
+                    // the phone typed the code: leave the code screens, the same as when this computer started it
+                    self.onboarding.on_paired(id, &self.backend);
+                    if self.settings_ui.devices.is_pairing() {
+                        self.backend.link_close_pairing();
+                        self.settings_ui.devices.on_paired(if name.is_empty() { "your device".into() } else { name });
+                    }
+                }
+                LinkReply::SyncResult { id, result } => {
+                    self.onboarding.on_synced(&id);
+                    match result {
+                        Ok(msg) | Err(msg) => self.toast(msg),
+                    }
+                }
             }
         }
     }
@@ -1079,6 +1093,17 @@ impl Shell {
         self.images.end_frame(renderer);
         // picked up from the next frame, so a change in settings shows right away
         renderer.blur_quality = settings_prefs::blur_quality(&self.settings);
+    }
+
+    // a picture picked during onboarding used to land only in a setting nothing else read; the profile takes it over once
+    fn adopt_onboarding_picture(&mut self) {
+        let Some(path) = settings_prefs::profile_avatar_path(&self.settings) else { return };
+        let Some(p) = self.profiles.active().cloned() else { return };
+        if p.avatar.is_none() && std::path::Path::new(&path).is_file() {
+            self.backend.profile(ProfileEdit::Avatar { id: p.id, path: Some(path) });
+        }
+        settings_prefs::set_pref(&mut self.settings, &["profile", "avatarPath"], serde_json::json!(""));
+        self.backend.update_settings(self.settings.clone());
     }
 
     // what pill.rs and pane.rs ask for covers through

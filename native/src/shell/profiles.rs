@@ -3,9 +3,9 @@
 use super::settings::{action_pill, card_group, page_title, row_divider, section_title};
 use super::Shell;
 use crate::backend::{ProfileEdit, ProfileNews};
-use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::gfx::{Color, ImageId, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
-use crate::ui::{col, div, icon, id, id_at, row, sub, text, Curve, El, Id, Ui};
+use crate::ui::{col, div, icon, id, id_at, image, row, sub, text, Curve, El, Id, Ui};
 use crate::widgets::{bounce, hover, text_field, TextFieldOpts};
 use mochy_core::profiles::{Check, Profile, Registry, PASSCODE_LENGTH};
 
@@ -40,6 +40,8 @@ pub(crate) struct ProfilesUi {
     setup: Option<Setup>,
     setup_pin: String,
     delete_armed: Option<String>,
+    // the screen's scale, kept from the last frame that drew, so pictures load at a sharp size
+    pub scale: f32,
 }
 
 impl ProfilesUi {
@@ -56,6 +58,19 @@ impl ProfilesUi {
 }
 
 impl Shell {
+    // the picture a profile was given, through the cover cache, or none to show its initial
+    pub(crate) fn profile_picture(&mut self, p: &Profile, size: f32) -> Option<ImageId> {
+        let path = p.avatar.as_deref()?;
+        let scale = if self.profiles.scale > 0.0 { self.profiles.scale } else { 1.0 };
+        self.covers(scale).get(path, size, size)
+    }
+
+    // the open profile's picture, for the sidebar and anywhere else that shows who's listening
+    pub(crate) fn active_picture(&mut self, size: f32) -> Option<ImageId> {
+        let p = self.profiles.active().cloned()?;
+        self.profile_picture(&p, size)
+    }
+
     pub(crate) fn accept_profiles(&mut self, news: ProfileNews) {
         let ui = &mut self.profiles;
         match news {
@@ -147,8 +162,11 @@ fn chrono_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-// a round badge with the first letter, tinted the profile's colour
-fn avatar<'a>(p: &Profile, size: f32) -> El<'a> {
+// the profile's picture when it has one, otherwise a round badge with the first letter, tinted the profile's colour
+fn avatar<'a>(p: &Profile, size: f32, picture: Option<ImageId>) -> El<'a> {
+    if let Some(img) = picture {
+        return image(img).size(size, size).radius(size * 0.5).no_shrink();
+    }
     let tint = if p.tint == 0 { Color::hex(0x8e8e93) } else { Color::hex(p.tint) };
     let letter: String = p.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
     row()
@@ -174,6 +192,7 @@ pub(super) fn draw_gate(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_
             }
         }
     }
+    shell.profiles.scale = scene.scale();
     let full = Rect::new(0.0, 0.0, w, h);
     scene.fill(full, 0.0, Color::BLACK.with_alpha(open));
     let content = match shell.profiles.asking.clone() {
@@ -181,6 +200,7 @@ pub(super) fn draw_gate(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_
         None => {
             let mut cards = row().gap(28.0).justify_center().wrap();
             for (i, p) in profiles.iter().enumerate() {
+                let pic = shell.profile_picture(p, 120.0);
                 let me = id_at("gate-profile", i);
                 let lit = hover(ui, me);
                 let press = bounce(ui, me, 1.05, 0.95);
@@ -191,7 +211,7 @@ pub(super) fn draw_gate(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_
                         .gap(14.0)
                         .align_center()
                         .scale(press)
-                        .child(avatar(p, 120.0).shadow(14.0 + 10.0 * lit, 40.0, Color::BLACK.with_alpha(0.5)).stroke(3.0, Color::WHITE.with_alpha(0.7 * lit)))
+                        .child(avatar(p, 120.0, pic).shadow(14.0 + 10.0 * lit, 40.0, Color::BLACK.with_alpha(0.5)).stroke(3.0, Color::WHITE.with_alpha(0.7 * lit)))
                         .child(row().gap(6.0).align_center().child(text(p.name.clone(), bold(17.0, Color::WHITE.with_alpha(0.75 + 0.25 * lit)).lines(1))).child_if(p.locked(), || icon("lock", 13.0, TEXT_SECONDARY))),
                 );
             }
@@ -224,6 +244,7 @@ fn passcode_pad<'a>(shell: &mut Shell, ui: &mut Ui, profiles: &[Profile], asked:
         shell.profiles.note = None;
     }
     let Some(p) = profiles.iter().find(|p| p.id == asked) else { return col() };
+    let pic = shell.profile_picture(p, 88.0);
     let filled = shell.profiles.pin.len();
     // a wrong code shakes the dots, settling on a spring over half a second
     let since = shell.clock_at - shell.profiles.shake_at;
@@ -263,7 +284,7 @@ fn passcode_pad<'a>(shell: &mut Shell, ui: &mut Ui, profiles: &[Profile], asked:
     col()
         .gap(22.0)
         .align_center()
-        .child(avatar(p, 88.0))
+        .child(avatar(p, 88.0, pic))
         .child(text(note, font(15.0, if shell.profiles.note.is_some() { Color::hex(0xff8a80) } else { TEXT_SECONDARY })))
         .child(dots)
         .child(pad.margin(10.0, 0.0, 0.0, 0.0))
@@ -301,13 +322,14 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
             (false, false) => "",
         };
         let armed = shell.profiles.delete_armed.as_deref() == Some(p.id.as_str());
+        let pic = shell.profile_picture(p, 40.0);
         let mut r = row()
             .w_full()
             .px(14.0)
             .py(12.0)
             .gap(14.0)
             .align_center()
-            .child(avatar(p, 40.0))
+            .child(avatar(p, 40.0, pic))
             .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text(p.name.clone(), bold(14.5, TEXT).lines(1))).child_if(!status.is_empty(), || text(status, font(12.5, TEXT_SECONDARY))));
         if !here {
             r = r.child(action_pill(ui, switch, "Switch", false, false));
@@ -322,6 +344,24 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let me_profile = reg.profiles.iter().find(|p| p.id == active).cloned();
     let mut mine = card_group().pad(14.0, 14.0, 14.0, 14.0).gap(12.0);
     if let Some(p) = &me_profile {
+        let (pick, clear_pic) = (id("pf-pic-pick"), id("pf-pic-clear"));
+        if ui.clicked(pick) {
+            shell.backend.profile(ProfileEdit::PickAvatar(p.id.clone()));
+        }
+        if ui.clicked(clear_pic) {
+            shell.backend.profile(ProfileEdit::Avatar { id: p.id.clone(), path: None });
+        }
+        let pic = shell.profile_picture(p, 64.0);
+        let has_pic = p.avatar.is_some();
+        mine = mine.child(
+            row()
+                .gap(14.0)
+                .align_center()
+                .child(avatar(p, 64.0, pic))
+                .child(div().grow(1.0))
+                .child(action_pill(ui, pick, if has_pic { "Change picture" } else { "Add picture" }, false, false))
+                .child_if(has_pic, || action_pill(ui, clear_pic, "Remove", true, false)),
+        );
         let name = shell.profiles.rename.get_or_insert_with(|| p.name.clone());
         let (field, _, submitted) = text_field(ui, id("pf-name"), name, TextFieldOpts { placeholder: "Name", max_len: 32, ..TextFieldOpts::default() });
         let save = id("pf-name-save");

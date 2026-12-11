@@ -152,6 +152,10 @@ pub enum ProfileEdit {
     Delete(String),
     Passcode { id: String, code: Option<String> },
     Check { id: String, code: String },
+    // a picture from a path already known (the one picked during onboarding), or none to clear it
+    Avatar { id: String, path: Option<String> },
+    // asks for a picture with the system's file picker first, then sets it
+    PickAvatar(String),
 }
 
 // what a search found, the top answer and sections for all, or one flat list with continuation for a filter
@@ -237,6 +241,8 @@ pub enum LinkReply {
     PairingResult(Result<PairingView, String>),
     SyncResult { id: String, result: Result<String, String> },
     RemoteError(String),
+    // a device finished pairing with this computer, whichever side started it
+    Paired { id: String, name: String },
 }
 
 enum Request {
@@ -364,8 +370,16 @@ impl Backend {
                     let lib_for_ev = library.clone();
                     link.start(env!("CARGO_PKG_VERSION"), move |event, payload| {
                         match event {
-                            "link://changed" | "link://remote" | "link://paired" | "link://controller" => {
+                            "link://changed" | "link://remote" | "link://controller" => {
                                 let _ = ev_req.send(Request::LinkState);
+                            }
+                            "link://paired" => {
+                                let _ = ev_req.send(Request::LinkState);
+                                let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                if !id.is_empty() && ev_link.send(LinkReply::Paired { id, name }).is_ok() {
+                                    ev_wake();
+                                }
                             }
                             "link://command" => {
                                 if ev_link.send(LinkReply::Command(payload)).is_ok() {
@@ -1114,7 +1128,19 @@ impl Backend {
                                     Some(Reply::Modules(list.clone()))
                                 }
                                 Request::Profile(edit) => {
+                                    let edit = match edit {
+                                        ProfileEdit::PickAvatar(id) => {
+                                            match crate::system::pick_file("Choose a profile picture", "Pictures", &["png", "jpg", "jpeg", "webp"]).await {
+                                                Some(path) => ProfileEdit::Avatar { id, path: Some(path.to_string_lossy().into_owned()) },
+                                                // closing the picker changes nothing
+                                                None => return,
+                                            }
+                                        }
+                                        other => other,
+                                    };
                                     let news = tokio::task::spawn_blocking(move || match edit {
+                                        ProfileEdit::Avatar { id, path } => profiles::set_avatar(&id, path.as_deref().map(Path::new)).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
+                                        ProfileEdit::PickAvatar(_) => ProfileNews::Changed(profiles::load()),
                                         ProfileEdit::Create(name) => profiles::create(&name).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
                                         ProfileEdit::Rename { id, name } => profiles::rename(&id, &name).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
                                         ProfileEdit::Delete(id) => profiles::delete(&id).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),

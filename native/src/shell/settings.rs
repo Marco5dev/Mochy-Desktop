@@ -80,6 +80,7 @@ impl SettingsUi {
 }
 
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32) {
+    shell.profiles.scale = scene.scale();
     // handle scrim / close clicks from previous frame before computing open animation
     if shell.settings_ui.open && (ui.clicked(id("sp-close")) || ui.clicked(id("sp-scrim"))) {
         shell.settings_ui.close(&shell.backend);

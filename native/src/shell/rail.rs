@@ -3,7 +3,7 @@
 use super::{Metrics, Shell, Tab};
 use crate::gfx::{Color, Rect, Scene, TextSystem};
 use crate::theme::{GLASS_BLUR, GLASS_SATURATION, RAIL_W, RAIL_X, SURFACE, TEXT_SECONDARY};
-use crate::ui::{col, div, icon, id, row, El, Id, Ui};
+use crate::ui::{col, div, icon, id, image, row, El, Id, Ui};
 use crate::widgets::{bounce, hover};
 
 // the rail's own glass is a little more see-through than the pill's
@@ -77,20 +77,24 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
 
     let profile = id("rail-profile");
     let profile_glow = hover(ui, profile);
+    shell.profiles.scale = scene.scale();
+    let picture = shell.active_picture(30.0);
+    let badge = match picture {
+        Some(img) => image(img).size(30.0, 30.0).radius(15.0).no_shrink().scale(1.0 + 0.07 * profile_glow),
+        None => row()
+            .size(30.0, 30.0)
+            .radius(15.0)
+            .center()
+            .scale(1.0 + 0.07 * profile_glow)
+            .bg_vertical(Color::rgba(0.894, 0.894, 0.91, 0.96), Color::rgba(0.569, 0.569, 0.596, 0.92))
+            .child(icon("profile", 15.0, Color::rgba(0.06, 0.06, 0.07, 0.85))),
+    };
     let footer = col()
         .align_center()
         .gap(6.0)
         .child(gear_btn)
         .child(
-            row().id(profile).size(38.0, 38.0).radius(19.0).center().bg(Color::WHITE.with_alpha(0.08 * profile_glow)).child(
-                row()
-                    .size(30.0, 30.0)
-                    .radius(15.0)
-                    .center()
-                    .scale(1.0 + 0.07 * profile_glow)
-                    .bg_vertical(Color::rgba(0.894, 0.894, 0.91, 0.96), Color::rgba(0.569, 0.569, 0.596, 0.92))
-                    .child(icon("profile", 15.0, Color::rgba(0.06, 0.06, 0.07, 0.85))),
-            ),
+            row().id(profile).size(38.0, 38.0).radius(19.0).center().bg(Color::WHITE.with_alpha(0.08 * profile_glow)).child(badge),
         );
 
     let rail = col()
