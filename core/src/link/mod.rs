@@ -380,11 +380,22 @@ fn new_code() -> String {
 
 // this computer's address on the wi-fi, for a network that hides devices from each other
 pub fn local_address() -> Option<String> {
+    // the address the os would route the lan through is the one a phone on the same wi-fi can reach; connecting
+    // a udp socket sends nothing, it only asks the routing table. without this, windows machines with hyper-v,
+    // wsl, virtualbox or vpn adapters could hand the phone 172.x / 192.168.56.1 and the computer looked offline
+    if let Some(ip) = routed_address() {
+        return Some(ip.to_string());
+    }
+    // unix interface names by prefix, and windows adapter friendly names by substring
     const VIRTUAL: &[&str] = &["utun", "tun", "tap", "ppp", "wg", "docker", "veth", "br-", "vmnet", "vboxnet", "bridge", "awdl", "llw", "anpi", "zt"];
+    const VIRTUAL_WINDOWS: &[&str] = &["vethernet", "virtualbox", "vmware", "hyper-v", "wsl", "npcap", "loopback", "bluetooth", "tailscale", "zerotier", "openvpn", "tap-", "wireguard", "nordlynx", "radmin", "hamachi"];
     let mut found: Vec<(u8, std::net::Ipv4Addr)> = if_addrs::get_if_addrs()
         .ok()?
         .into_iter()
-        .filter(|i| !i.is_loopback() && !VIRTUAL.iter().any(|v| i.name.starts_with(v)))
+        .filter(|i| {
+            let lower = i.name.to_ascii_lowercase();
+            !i.is_loopback() && !VIRTUAL.iter().any(|v| i.name.starts_with(v)) && !VIRTUAL_WINDOWS.iter().any(|v| lower.contains(v))
+        })
         .filter_map(|i| match i.ip() {
             std::net::IpAddr::V4(v4) if !v4.is_link_local() => {
                 let rank = if v4.octets()[0] == 192 && v4.octets()[1] == 168 { 0 } else if v4.is_private() { 1 } else { 2 };
@@ -395,6 +406,16 @@ pub fn local_address() -> Option<String> {
         .collect();
     found.sort();
     found.first().map(|(_, ip)| ip.to_string())
+}
+
+// the source address of the default route, only when it's a private lan address a phone could share
+fn routed_address() -> Option<std::net::Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_private() && !v4.is_loopback() && !v4.is_link_local() => Some(v4),
+        _ => None,
+    }
 }
 
 fn computer_name() -> String {

@@ -105,9 +105,12 @@ impl Mdns {
         let props: HashMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let host = format!("{}.local.", host_label);
         let instance: String = instance.chars().take(60).collect();
-        match ServiceInfo::new(service, &instance, &host, "", port, props) {
+        // announce only the lan address a phone can reach; auto would also announce hyper-v/wsl/vpn adapters,
+        // and android's nsd resolves to whichever comes first, often one the phone can't route to
+        let address = super::local_address();
+        match ServiceInfo::new(service, &instance, &host, address.as_deref().unwrap_or(""), port, props) {
             Ok(info) => {
-                let info = info.enable_addr_auto();
+                let info = if address.is_some() { info } else { info.enable_addr_auto() };
                 let fullname = info.get_fullname().to_string();
                 if daemon.register(info).is_ok() {
                     self.adverts.lock().unwrap().insert(service.to_string(), fullname);
