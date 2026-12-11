@@ -385,6 +385,11 @@ impl Backend {
                             "settings://changed" => {
                                 let _ = ev_req.send(Request::GetSettings);
                             }
+                            "link://log" => {
+                                if let Some(line) = payload.as_str() {
+                                    crate::diag::log(line);
+                                }
+                            }
                             _ => {}
                         }
                         let _ = (&ev_lib, &lib_for_ev);

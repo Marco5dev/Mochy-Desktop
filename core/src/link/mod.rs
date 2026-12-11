@@ -564,6 +564,11 @@ impl LinkHub {
         self.emit("link://changed", Value::Null);
     }
 
+    // a line for the app's log file; eprintln goes nowhere in a windows gui build
+    fn note(&self, line: impl Into<String>) {
+        self.emit("link://log", Value::String(format!("[link] {}", line.into())));
+    }
+
     // brings the link up, the server, the wi-fi watch, the hello loop and the remote's poll, and its events go to emit
     pub async fn start(self: &Arc<Self>, app_version: &'static str, emit: impl Fn(&str, Value) + Send + Sync + 'static) {
         let _ = self.app_version.set(app_version);
@@ -633,11 +638,16 @@ impl LinkHub {
         match http::Server::start(LINK_PORT, handler).await {
             Ok(server) => {
                 let port = server.port;
+                if port != LINK_PORT {
+                    self.note(format!("port {LINK_PORT} was unavailable, link server on {port} instead"));
+                } else {
+                    self.note(format!("link server listening on 0.0.0.0:{port}, lan address {:?}", local_address()));
+                }
                 *slot = Some(server);
                 port
             }
             Err(e) => {
-                eprintln!("[link] couldn't start the link server: {e}");
+                self.note(format!("couldn't start the link server: {e}"));
                 0
             }
         }
@@ -1132,6 +1142,9 @@ impl LinkHub {
             None => return,
         };
         let was_around = self.live.read().await.get(id).map(|l| now_ms() - l.seen_at < LIVE_FOR_MS).unwrap_or(false);
+        if !was_around {
+            self.note(format!("{id} came around at {host}:{port}"));
+        }
         let previous = self.live.read().await.get(id).cloned();
         let live = LiveDevice {
             id: id.to_string(),
@@ -1563,7 +1576,14 @@ impl LinkHub {
                         }
                         Turned::Elsewhere => break,
                     },
-                    _ => break,
+                    Ok(r) => {
+                        self.note(format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
+                        break;
+                    }
+                    Err(e) => {
+                        self.note(format!("hello to {} at {host}:{port} failed: {e}", device.name));
+                        break;
+                    }
                 }
             }
         }
